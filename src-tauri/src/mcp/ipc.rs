@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::db::queries::{
     find_recent_nodes_since, load_graph_snapshot, read_sync_fingerprint, ContradictionFlag,
-    MemoryNodeRecord,
+    LinkedNodeSummary, MemoryNodeRecord,
 };
 use crate::db::BrainDatabase;
 use crate::mcp::server::{PulseEmitter, SynapsePulseEvent};
@@ -27,9 +27,13 @@ pub enum IpcEventMessage {
     },
     NodeCommitted {
         node: MemoryNodeRecord,
+        #[serde(default)]
+        linked_nodes: Vec<LinkedNodeSummary>,
         potential_contradictions: Vec<String>,
         #[serde(default)]
         contradiction_flags: Vec<ContradictionFlag>,
+        #[serde(default)]
+        source: String,
     },
 }
 
@@ -37,9 +41,13 @@ pub enum IpcEventMessage {
 #[serde(rename_all = "camelCase")]
 pub struct NodeCommittedPayload {
     pub node: MemoryNodeRecord,
+    #[serde(default)]
+    pub linked_nodes: Vec<LinkedNodeSummary>,
     pub potential_contradictions: Vec<String>,
     #[serde(default)]
     pub contradiction_flags: Vec<ContradictionFlag>,
+    #[serde(default)]
+    pub source: String,
 }
 
 /// Emitter used by `--mcp-stdio` child processes to push real-time events
@@ -101,13 +109,17 @@ impl PulseEmitter for IpcPulseEmitter {
     fn emit_node_committed(
         &self,
         node: &MemoryNodeRecord,
+        linked_nodes: &[LinkedNodeSummary],
         potential_contradictions: &[String],
         contradiction_flags: &[ContradictionFlag],
+        source: &str,
     ) {
         let _ = self.send_message(&IpcEventMessage::NodeCommitted {
             node: node.clone(),
+            linked_nodes: linked_nodes.to_vec(),
             potential_contradictions: potential_contradictions.to_vec(),
             contradiction_flags: contradiction_flags.to_vec(),
+            source: source.to_string(),
         });
     }
 }
@@ -198,6 +210,7 @@ pub fn spawn_wal_monitor(
                                             activated_edge_keys: Vec::new(),
                                             estimated_tokens_saved: 0,
                                             hits: Vec::new(),
+                                            source: "mcp".to_string(),
                                         },
                                     );
                                 }
@@ -228,15 +241,19 @@ fn dispatch_ipc_to_ui(
         }
         IpcEventMessage::NodeCommitted {
             node,
+            linked_nodes,
             potential_contradictions,
             contradiction_flags,
+            source,
         } => {
             let _ = app.emit(
                 "brain://node-committed",
                 &NodeCommittedPayload {
                     node,
+                    linked_nodes,
                     potential_contradictions: potential_contradictions.clone(),
                     contradiction_flags,
+                    source,
                 },
             );
             if !potential_contradictions.is_empty() {

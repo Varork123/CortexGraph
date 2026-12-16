@@ -50,7 +50,9 @@ impl NodeType {
 #[serde(rename_all = "snake_case")]
 pub enum EdgeRelation {
     RelatesTo,
+    PartOf,
     DependsOn,
+    Fixes,
     Contradicts,
     DerivedFrom,
 }
@@ -59,7 +61,9 @@ impl EdgeRelation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RelatesTo => "relates_to",
+            Self::PartOf => "part_of",
             Self::DependsOn => "depends_on",
+            Self::Fixes => "fixes",
             Self::Contradicts => "contradicts",
             Self::DerivedFrom => "derived_from",
         }
@@ -68,7 +72,9 @@ impl EdgeRelation {
     pub fn from_db(value: &str) -> Result<Self, DbError> {
         match value {
             "relates_to" => Ok(Self::RelatesTo),
+            "part_of" => Ok(Self::PartOf),
             "depends_on" => Ok(Self::DependsOn),
+            "fixes" => Ok(Self::Fixes),
             "contradicts" => Ok(Self::Contradicts),
             "derived_from" => Ok(Self::DerivedFrom),
             other => Err(DbError::QueryFailed(format!("unknown relation: {other}"))),
@@ -169,9 +175,22 @@ pub struct ContradictionFlag {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LinkedNodeSummary {
+    pub id: String,
+    pub title: String,
+    pub node_type: NodeType,
+    pub relation: EdgeRelation,
+    pub weight: f64,
+    pub similarity: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommitNodeResult {
     pub node: MemoryNodeRecord,
     pub created_edges: Vec<MemoryEdgeRecord>,
+    pub linked_nodes: Vec<LinkedNodeSummary>,
     pub potential_contradictions: Vec<String>,
     pub contradiction_flags: Vec<ContradictionFlag>,
 }
@@ -329,6 +348,11 @@ pub fn seed_if_empty(db: &BrainDatabase) -> Result<(), DbError> {
     db.with_conn(|conn| {
         let tx = conn
             .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute("DELETE FROM vec_nodes", [])
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.execute("DELETE FROM fts_nodes", [])
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
         for (
@@ -591,40 +615,59 @@ pub fn commit_node(
     };
 
     let mut created_edges = Vec::new();
+    let mut linked_nodes = Vec::new();
     let mut potential_contradictions = Vec::new();
     let mut contradiction_flags = Vec::new();
 
     db.with_conn(|conn| {
-        let similar_candidates = vector_knn_conn(conn, &embedding_bytes, 6)?;
+        let similar_candidates = vector_knn_conn(conn, &embedding_bytes, 10)?;
         let existing_nodes = load_all_nodes_conn(conn)?;
         let existing_map: HashMap<String, MemoryNodeRecord> =
             existing_nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
 
-        // Evaluate candidate nodes from vector KNN + shared significant tokens
-        let mut candidate_sims: Vec<(MemoryNodeRecord, f64)> = Vec::new();
-        let mut seen_ids = HashSet::new();
+        let new_full_text = format!("{} {}", node.title, node.content);
+        let mut candidate_scores: HashMap<String, (MemoryNodeRecord, f64, f64, f64, usize)> =
+            HashMap::new();
 
         for (cand_id, distance) in &similar_candidates {
             if let Some(existing) = existing_map.get(cand_id) {
-                let similarity = (1.0 - (distance * distance) / 2.0).clamp(0.0, 1.0);
-                seen_ids.insert(cand_id.clone());
-                candidate_sims.push((existing.clone(), similarity));
+                let vec_sim = (1.0 - (distance * distance) / 2.0).clamp(0.0, 1.0);
+                let lex_overlap = lexical_topic_overlap(
+                    &new_full_text,
+                    &format!("{} {}", existing.title, existing.content),
+                );
+                let (term_score, shared_terms) = auto_link_term_score(
+                    &new_full_text,
+                    &format!("{} {}", existing.title, existing.content),
+                );
+                let combined = (vec_sim * 0.72 + term_score.max(lex_overlap) * 0.55).clamp(0.0, 1.0);
+                candidate_scores.insert(
+                    cand_id.clone(),
+                    (existing.clone(), combined, vec_sim, lex_overlap.max(term_score), shared_terms),
+                );
             }
         }
 
-        // Also check lexical topic overlap in case a conflicting update uses different phrasing
+        // Also check lexical topic overlap for nodes outside top-K vector KNN
         for existing in existing_map.values() {
-            if seen_ids.contains(&existing.id) {
+            if candidate_scores.contains_key(&existing.id) {
                 continue;
             }
-            let overlap = lexical_topic_overlap(
-                &format!("{} {}", node.title, node.content),
-                &format!("{} {}", existing.title, existing.content),
-            );
-            if overlap >= 0.28 {
-                candidate_sims.push((existing.clone(), overlap));
+            let existing_text = format!("{} {}", existing.title, existing.content);
+            let lex_overlap = lexical_topic_overlap(&new_full_text, &existing_text);
+            let (term_score, shared_terms) = auto_link_term_score(&new_full_text, &existing_text);
+            let best_lex = lex_overlap.max(term_score);
+            if best_lex >= 0.15 || shared_terms >= 2 {
+                candidate_scores.insert(
+                    existing.id.clone(),
+                    (existing.clone(), best_lex * 0.85, 0.0, best_lex, shared_terms),
+                );
             }
         }
+
+        let mut candidate_sims: Vec<(MemoryNodeRecord, f64, f64, f64, usize)> =
+            candidate_scores.into_values().collect();
+        candidate_sims.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let tx = conn
             .transaction()
@@ -660,19 +703,22 @@ pub fn commit_node(
         )
         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
+        let mut already_linked_ids: HashSet<String> = HashSet::new();
+
         // Check contradictions against non-archive candidates
-        for (existing, similarity) in &candidate_sims {
+        for (existing, combined, vec_sim, lex_overlap, _) in &candidate_sims {
             if existing.node_type == NodeType::Archive {
                 continue;
             }
-            if let Some((reason, severity)) = detect_conflict(&node, existing, *similarity) {
+            let conflict_sim = (*combined).max(*vec_sim).max(*lex_overlap);
+            if let Some((reason, severity)) = detect_conflict(&node, existing, conflict_sim) {
                 potential_contradictions.push(existing.id.clone());
                 contradiction_flags.push(ContradictionFlag {
                     existing_node_id: existing.id.clone(),
                     existing_title: existing.title.clone(),
                     reason: reason.clone(),
                     severity,
-                    similarity: (*similarity * 1000.0).round() / 1000.0,
+                    similarity: (conflict_sim * 1000.0).round() / 1000.0,
                 });
 
                 if let Some(edge) = insert_edge_tx(
@@ -683,7 +729,17 @@ pub fn commit_node(
                     0.85,
                     now,
                 )? {
+                    already_linked_ids.insert(existing.id.clone());
                     created_edges.push(edge);
+                    linked_nodes.push(LinkedNodeSummary {
+                        id: existing.id.clone(),
+                        title: existing.title.clone(),
+                        node_type: existing.node_type,
+                        relation: EdgeRelation::Contradicts,
+                        weight: 0.85,
+                        similarity: (conflict_sim * 1000.0).round() / 1000.0,
+                        reason: reason.clone(),
+                    });
                 }
 
                 // Record immutable revision link without modifying or deleting the previous node
@@ -710,16 +766,69 @@ pub fn commit_node(
 
         if let Some(target_id) = input.link_to_id.as_ref().filter(|s| !s.is_empty()) {
             let rel = input.relation.unwrap_or(EdgeRelation::RelatesTo);
-            if let Some(edge) = insert_edge_tx(&tx, &node.id, target_id, rel, 0.75, now)? {
+            if let Some(edge) = insert_edge_tx(&tx, &node.id, target_id, rel, 0.80, now)? {
+                already_linked_ids.insert(target_id.clone());
                 created_edges.push(edge);
-            }
-        } else if potential_contradictions.is_empty() {
-            if let Some((best_existing, similarity)) = candidate_sims.first() {
-                let rel = input.relation.unwrap_or(EdgeRelation::RelatesTo);
-                let weight = (0.45 + similarity * 0.45).clamp(0.4, 0.95);
-                if let Some(edge) = insert_edge_tx(&tx, &node.id, &best_existing.id, rel, weight, now)? {
-                    created_edges.push(edge);
+                if let Some(target_node) = existing_map.get(target_id) {
+                    linked_nodes.push(LinkedNodeSummary {
+                        id: target_node.id.clone(),
+                        title: target_node.title.clone(),
+                        node_type: target_node.node_type,
+                        relation: rel,
+                        weight: 0.80,
+                        similarity: 1.0,
+                        reason: "Явная связь при создании".to_string(),
+                    });
                 }
+            }
+        }
+
+        // Smart semantic auto-linking to up to 3 closest active nodes
+        let max_auto_links = if input.link_to_id.as_ref().is_some_and(|s| !s.is_empty()) {
+            2
+        } else {
+            3
+        };
+        let mut auto_added = 0usize;
+
+        for (existing, combined, vec_sim, lex_overlap, shared_terms) in &candidate_sims {
+            if auto_added >= max_auto_links {
+                break;
+            }
+            if existing.node_type == NodeType::Archive || already_linked_ids.contains(&existing.id) {
+                continue;
+            }
+            let qualifies =
+                *combined >= 0.14 || *vec_sim >= 0.20 || *lex_overlap >= 0.16 || *shared_terms >= 2;
+            if !qualifies && !(created_edges.is_empty() && *vec_sim >= 0.12 && auto_added == 0) {
+                continue;
+            }
+
+            let (inferred_rel, reason) = if auto_added == 0 && input.link_to_id.is_none() {
+                if let Some(explicit_rel) = input.relation {
+                    (explicit_rel, "Заданный тип связи".to_string())
+                } else {
+                    infer_edge_relation(&node, existing)
+                }
+            } else {
+                infer_edge_relation(&node, existing)
+            };
+
+            let score = (*combined).max(*vec_sim).max(*lex_overlap);
+            let weight = ((0.45 + score * 0.48).clamp(0.42, 0.95) * 1000.0).round() / 1000.0;
+            if let Some(edge) = insert_edge_tx(&tx, &node.id, &existing.id, inferred_rel, weight, now)? {
+                already_linked_ids.insert(existing.id.clone());
+                created_edges.push(edge);
+                linked_nodes.push(LinkedNodeSummary {
+                    id: existing.id.clone(),
+                    title: existing.title.clone(),
+                    node_type: existing.node_type,
+                    relation: inferred_rel,
+                    weight,
+                    similarity: (score * 1000.0).round() / 1000.0,
+                    reason,
+                });
+                auto_added += 1;
             }
         }
 
@@ -730,6 +839,7 @@ pub fn commit_node(
     Ok(CommitNodeResult {
         node,
         created_edges,
+        linked_nodes,
         potential_contradictions,
         contradiction_flags,
     })
@@ -806,7 +916,10 @@ pub fn delete_node(db: &BrainDatabase, id: &str) -> Result<(), DbError> {
         let tx = conn
             .transaction()
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
         tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![id])
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.execute("DELETE FROM fts_nodes WHERE node_id = ?1", params![id])
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
@@ -829,6 +942,7 @@ pub fn link_nodes(
         let tx = conn
             .transaction()
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
         let edge = insert_edge_tx(&tx, source_id, target_id, relation, 0.65, now)?
             .ok_or_else(|| DbError::QueryFailed("failed to create edge".to_string()))?;
         tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
@@ -1342,6 +1456,20 @@ fn lexical_topic_overlap(a: &str, b: &str) -> f64 {
     }
 }
 
+fn auto_link_term_score(a: &str, b: &str) -> (f64, usize) {
+    let ta = tokenize_terms(a);
+    let tb = tokenize_terms(b);
+    if ta.is_empty() || tb.is_empty() {
+        return (0.0, 0);
+    }
+    let inter = ta.intersection(&tb).count();
+    let min_len = ta.len().min(tb.len()) as f64;
+    let sum_len = (ta.len() + tb.len()) as f64;
+    let dice = (2.0 * inter as f64) / sum_len;
+    let overlap = (inter as f64) / min_len;
+    ((dice * 0.5 + overlap * 0.5).clamp(0.0, 1.0), inter)
+}
+
 fn extract_port_or_version_tokens(text: &str) -> Vec<String> {
     text.to_lowercase()
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`'))
@@ -1436,6 +1564,53 @@ fn detect_conflict(
     }
 
     None
+}
+
+fn infer_edge_relation(
+    new_node: &MemoryNodeRecord,
+    existing: &MemoryNodeRecord,
+) -> (EdgeRelation, String) {
+    let text = format!("{} {}", new_node.title, new_node.content).to_lowercase();
+
+    let fix_cues = [
+        "fix", "fixed", "fixes", "bugfix", "hotfix", "patch", "workaround", "resolved",
+        "исправ", "почин", "фикс", "баг", "ошибк", "устран", "решен",
+    ];
+    if fix_cues.iter().any(|c| text.contains(c)) {
+        return (
+            EdgeRelation::Fixes,
+            format!("Исправление / решение для «{}»", existing.title),
+        );
+    }
+
+    let depends_cues = [
+        "depends on", "requires", "using", "uses ", "powered by", "built with", "based on",
+        "зависит", "требует", "использует", "подключен", "на базе", "опирается",
+    ];
+    if depends_cues.iter().any(|c| text.contains(c)) {
+        return (
+            EdgeRelation::DependsOn,
+            format!("Зависимость / стек с «{}»", existing.title),
+        );
+    }
+
+    let part_cues = [
+        "part of", "submodule", "module", "component", "endpoint", "section", "sub-system",
+        "часть", "модуль", "компонент", "подсистема", "раздел", "входит в",
+    ];
+    if part_cues.iter().any(|c| text.contains(c))
+        || (new_node.node_type != NodeType::Core && existing.node_type == NodeType::Core)
+    {
+        return (
+            EdgeRelation::PartOf,
+            format!("Элемент / подсистема «{}»", existing.title),
+        );
+    }
+
+    (
+        EdgeRelation::RelatesTo,
+        format!("Семантическая близость с «{}»", existing.title),
+    )
 }
 
 fn get_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>, DbError> {

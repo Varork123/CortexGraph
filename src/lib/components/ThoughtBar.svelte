@@ -1,12 +1,33 @@
 <script lang="ts">
   import { brainStore } from '../stores/brainStore.svelte';
-  import type { NodeType } from '../types/graph';
+  import type { EdgeRelation, NodeType } from '../types/graph';
+
+  const RELATIONS: EdgeRelation[] = [
+    'relates_to',
+    'part_of',
+    'depends_on',
+    'fixes',
+    'derived_from',
+    'contradicts',
+  ];
 
   let query = $state('');
   let showAddForm = $state(false);
   let newTitle = $state('');
   let newContent = $state('');
   let newType = $state<NodeType>('semantic');
+  let linkToSelected = $state(false);
+  let newRelation = $state<EdgeRelation>('relates_to');
+  let lastSeenNonce = 0;
+
+  $effect(() => {
+    const nonce = brainStore.addFormRequestNonce;
+    if (nonce > lastSeenNonce) {
+      lastSeenNonce = nonce;
+      showAddForm = true;
+      linkToSelected = brainStore.addFormPreferLinked && Boolean(brainStore.selectedNode);
+    }
+  });
 
   async function handleRecall(event: SubmitEvent): Promise<void> {
     event.preventDefault();
@@ -16,13 +37,17 @@
   async function handleCreateNode(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (!newTitle.trim() && !newContent.trim()) return;
+    const selectedId = brainStore.selectedNode?.id;
     await brainStore.createNode({
       title: newTitle.trim() || 'Новый нейрон',
       content: newContent.trim(),
       nodeType: newType,
+      linkToId: linkToSelected && selectedId ? selectedId : undefined,
+      relation: linkToSelected && selectedId ? newRelation : undefined,
     });
     newTitle = '';
     newContent = '';
+    linkToSelected = false;
     showAddForm = false;
   }
 </script>
@@ -53,25 +78,65 @@
         <textarea
           rows={2}
           bind:value={newContent}
-          placeholder="Факт, архитектурное решение или контекст (Markdown)..."
+          placeholder="Факт, архитектурное решение, фикс бага или контекст (Markdown)..."
           class="w-full resize-none rounded-lg border border-slate-700/80 bg-[#06080d] px-3 py-2 text-xs text-slate-200 outline-none focus:border-cyan-400"
         ></textarea>
-        <div class="flex justify-end gap-2">
-          <button
-            type="button"
-            onclick={() => (showAddForm = false)}
-            class="rounded-lg px-3 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-          >
-            Отмена
-          </button>
-          <button
-            type="submit"
-            class="rounded-lg bg-cyan-500 px-3.5 py-1 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400"
-          >
-            Сохранить нейрон
-          </button>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          {#if brainStore.selectedNode}
+            <div class="flex items-center gap-2 text-[11px] text-slate-300">
+              <label class="flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  bind:checked={linkToSelected}
+                  class="h-3.5 w-3.5 accent-cyan-400"
+                />
+                <span class="max-w-52 truncate">
+                  Связать с «{brainStore.selectedNode.title}»
+                </span>
+              </label>
+              {#if linkToSelected}
+                <select
+                  bind:value={newRelation}
+                  class="rounded-md border border-slate-700/80 bg-[#06080d] px-1.5 py-0.5 text-[11px] text-cyan-300 outline-none"
+                >
+                  {#each RELATIONS as rel}
+                    <option value={rel}>{rel}</option>
+                  {/each}
+                </select>
+              {/if}
+            </div>
+          {:else}
+            <span class="text-[11px] text-slate-500">
+              Умное авто-связывание с похожими нейронами включено
+            </span>
+          {/if}
+
+          <div class="flex justify-end gap-2">
+            <button
+              type="button"
+              onclick={() => (showAddForm = false)}
+              class="rounded-lg px-3 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+            >
+              Отмена
+            </button>
+            <button
+              type="submit"
+              class="rounded-lg bg-cyan-500 px-3.5 py-1 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400"
+            >
+              Сохранить нейрон
+            </button>
+          </div>
         </div>
       </form>
+    {/if}
+
+    {#if brainStore.lastCommitSummary && !showAddForm}
+      <div class="flex justify-center">
+        <p class="rounded-full border border-emerald-500/30 bg-[#0c101a]/90 px-3 py-1 text-[11px] text-emerald-300 backdrop-blur-md">
+          {brainStore.lastCommitSummary}
+        </p>
+      </div>
     {/if}
 
     <form
@@ -97,7 +162,10 @@
       </button>
       <button
         type="button"
-        onclick={() => (showAddForm = !showAddForm)}
+        onclick={() => {
+          linkToSelected = false;
+          showAddForm = !showAddForm;
+        }}
         class="rounded-xl bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
       >
         + Нейрон

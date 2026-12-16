@@ -11,12 +11,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::brain::sleep::{self, SleepConsolidationReport};
 use crate::db::cartridges::{
-    self, build_registry_summary, cartridges_folder_path, load_registry, record_recent_path,
-    sanitize_cartridge_slug, save_registry, CartridgeRegistrySummary,
+    self, build_registry_summary, cartridges_folder_path, get_project_binding, load_registry,
+    paths_equal_path, record_recent_path, resolve_brain_for_cwd, sanitize_cartridge_slug,
+    save_registry, set_project_binding, CartridgeRegistrySummary,
 };
 use crate::db::queries::{
     self, CommitNodeInput, CommitNodeResult, ContradictionFlag, EdgeRelation, GraphSnapshot,
-    MemoryEdgeRecord, MemoryNodeRecord, NodeRevisionRecord, RecallResult, UpdateNodeInput,
+    LinkedNodeSummary, MemoryEdgeRecord, MemoryNodeRecord, NodeRevisionRecord, RecallResult,
+    UpdateNodeInput,
 };
 use crate::db::BrainDatabase;
 use crate::mcp::installer::{self, McpClientStatus, McpInstallSummary};
@@ -54,15 +56,19 @@ impl PulseEmitter for TauriPulseEmitter {
     fn emit_node_committed(
         &self,
         node: &MemoryNodeRecord,
+        linked_nodes: &[LinkedNodeSummary],
         potential_contradictions: &[String],
         contradiction_flags: &[ContradictionFlag],
+        source: &str,
     ) {
         let _ = self.app.emit(
             "brain://node-committed",
             &NodeCommittedPayload {
                 node: node.clone(),
+                linked_nodes: linked_nodes.to_vec(),
                 potential_contradictions: potential_contradictions.to_vec(),
                 contradiction_flags: contradiction_flags.to_vec(),
+                source: source.to_string(),
             },
         );
         if !potential_contradictions.is_empty() {
@@ -99,8 +105,10 @@ fn commit_memory_node(
     let emitter = TauriPulseEmitter { app };
     emitter.emit_node_committed(
         &result.node,
+        &result.linked_nodes,
         &result.potential_contradictions,
         &result.contradiction_flags,
+        "ui",
     );
     Ok(result)
 }
@@ -180,6 +188,7 @@ fn recall_memory(
             activated_edge_keys: recall.activated_edge_keys.clone(),
             estimated_tokens_saved: recall.estimated_tokens_saved,
             hits: trace_hits,
+            source: "ui".to_string(),
         });
     }
 
@@ -205,6 +214,7 @@ fn reinforce_memory(
             activated_edge_keys: Vec::new(),
             estimated_tokens_saved: 0,
             hits: Vec::new(),
+            source: "ui".to_string(),
         });
     }
 
@@ -240,13 +250,25 @@ fn mcp_jsonrpc_request(
 }
 
 #[tauri::command]
-fn get_mcp_install_status() -> McpInstallSummary {
-    installer::get_all_client_statuses()
+fn get_mcp_install_status(state: State<'_, AppState>) -> Result<McpInstallSummary, String> {
+    let db = state.current_db()?;
+    let reg = load_registry(&state.app_data_dir, &state.default_brain_path);
+    let active_path = db.path().display().to_string();
+    let project_path = get_project_binding(&reg, db.path());
+    Ok(installer::get_all_client_statuses_with_brain(
+        active_path,
+        project_path,
+    ))
 }
 
 #[tauri::command]
 fn install_mcp_client(client_id: String) -> Result<McpClientStatus, String> {
     installer::install_client_by_id(&client_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn uninstall_mcp_client(client_id: String) -> Result<McpClientStatus, String> {
+    installer::uninstall_client_by_id(&client_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -328,8 +350,29 @@ fn switch_brain_cartridge(
     path: String,
 ) -> Result<GraphSnapshot, String> {
     let target = PathBuf::from(&path);
-    let seed_if_default = target == state.default_brain_path;
+    let seed_if_default = paths_equal_path(&target, &state.default_brain_path);
     switch_to_cartridge_path(&app, &state, &target, seed_if_default)
+}
+
+#[tauri::command]
+fn bind_cartridge_project(
+    state: State<'_, AppState>,
+    cartridge_path: String,
+    project_path: Option<String>,
+) -> Result<CartridgeRegistrySummary, String> {
+    let db = state.current_db()?;
+    let mut reg = load_registry(&state.app_data_dir, &state.default_brain_path);
+    set_project_binding(
+        &mut reg,
+        &PathBuf::from(&cartridge_path),
+        project_path.as_deref(),
+    );
+    save_registry(&state.app_data_dir, &reg).map_err(|e| e.to_string())?;
+    Ok(build_registry_summary(
+        &state.app_data_dir,
+        &state.default_brain_path,
+        db.path(),
+    ))
 }
 
 #[tauri::command]
@@ -388,9 +431,23 @@ pub fn default_app_data_dir_for_cli() -> PathBuf {
 }
 
 pub fn default_brain_path_for_cli() -> PathBuf {
+    if let Some(env_brain) = std::env::var_os("CORTEXGRAPH_BRAIN") {
+        let candidate = PathBuf::from(env_brain);
+        if !candidate.as_os_str().is_empty() {
+            return candidate;
+        }
+    }
+
     let data_dir = default_app_data_dir_for_cli();
     let default_path = data_dir.join("default.brain");
     let reg = cartridges::load_registry(&data_dir, &default_path);
+
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(bound) = resolve_brain_for_cwd(&reg, &cwd) {
+            return bound;
+        }
+    }
+
     let active = PathBuf::from(&reg.active_path);
     if active.exists() {
         active
@@ -436,7 +493,8 @@ pub fn run() {
             let default_brain_path = app_data_dir.join("default.brain");
             let mut reg = load_registry(&app_data_dir, &default_brain_path);
             let active_candidate = PathBuf::from(&reg.active_path);
-            let db = if active_candidate != default_brain_path && active_candidate.exists() {
+            let is_default_active = paths_equal_path(&active_candidate, &default_brain_path);
+            let db = if !is_default_active && active_candidate.exists() {
                 BrainDatabase::open_cartridge(&active_candidate).or_else(|_| {
                     BrainDatabase::open(&default_brain_path)
                 })
@@ -489,12 +547,14 @@ pub fn run() {
             mcp_jsonrpc_request,
             get_mcp_install_status,
             install_mcp_client,
+            uninstall_mcp_client,
             install_all_mcp_clients,
             export_brain_cartridge,
             import_brain_cartridge,
             list_brain_cartridges,
             create_brain_cartridge,
             switch_brain_cartridge,
+            bind_cartridge_project,
             reset_active_brain
         ])
         .run(tauri::generate_context!())
@@ -508,7 +568,7 @@ mod tests {
     use super::*;
     use crate::db::queries::NodeType;
     use crate::mcp::installer::{
-        inspect_client_at_path, install_client_at_path, SupportedClient,
+        inspect_client_at_path, install_client_at_path, uninstall_client_at_path, SupportedClient,
     };
     use crate::mcp::ipc::{run_ipc_server_loop, IpcEventMessage};
     use crate::mcp::server::NoopPulseEmitter;
@@ -700,6 +760,7 @@ mod tests {
             activated_edge_keys: vec!["core-architecture->sem-sqlite-vec".to_string()],
             estimated_tokens_saved: 420,
             hits: Vec::new(),
+            source: "mcp".to_string(),
         });
 
         let received = rx
@@ -911,9 +972,226 @@ mod tests {
         default_db.reset(true).expect("reset default with starter");
         let after_seed_reset = queries::load_graph_snapshot(&default_db).expect("load seeded");
         assert!(after_seed_reset.nodes.len() >= 8);
+        assert!(after_seed_reset.tokens_saved > 0);
 
         drop(blank_db);
         drop(default_db);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_installer_honest_connected_status_and_uninstall() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-uninst-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let cfg_path = temp_dir.join("mcp.json");
+        let fake_exe = temp_dir.join("cortexgraph.exe");
+        std::fs::write(&fake_exe, b"stub").expect("create fake exe");
+        let exe_str = fake_exe.display().to_string();
+
+        // Missing config is never connected
+        let missing = inspect_client_at_path(SupportedClient::Cursor, &cfg_path, &exe_str);
+        assert!(!missing.config_exists);
+        assert!(!missing.installed);
+        assert!(!missing.connected);
+
+        // Install creates valid entry pointing to existing exe -> connected
+        let installed = install_client_at_path(SupportedClient::Cursor, &cfg_path, &exe_str)
+            .expect("install client");
+        assert!(installed.installed);
+        assert!(installed.up_to_date);
+        assert!(installed.connected);
+        assert!(installed.configured_binary_exists);
+
+        // Different target binary path -> installed, but NOT up_to_date and NOT connected
+        let other_exe = temp_dir.join("other-cortexgraph.exe");
+        let stale = inspect_client_at_path(
+            SupportedClient::Cursor,
+            &cfg_path,
+            &other_exe.display().to_string(),
+        );
+        assert!(stale.installed);
+        assert!(!stale.up_to_date);
+        assert!(!stale.connected);
+
+        // Uninstall removes cortexgraph cleanly
+        let uninstalled = uninstall_client_at_path(SupportedClient::Cursor, &cfg_path, &exe_str)
+            .expect("uninstall client");
+        assert!(!uninstalled.installed);
+        assert!(!uninstalled.connected);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_smart_autolink_and_mcp_commit_response() {
+        let db = BrainDatabase::open_in_memory().expect("in-memory db");
+        let emitter = NoopPulseEmitter;
+
+        let resp = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_commit",
+                    "arguments": {
+                        "title": "Fix sqlite-vec FTS5 query crash",
+                        "content": "Исправили ошибку в sqlite-vec и FTS5 поиске для CortexGraph",
+                        "nodeType": "episodic"
+                    }
+                }
+            }),
+        )
+        .expect("mcp commit response");
+
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        let parsed: Value = serde_json::from_str(text).expect("parse json");
+        let linked = parsed["linkedNodes"].as_array().expect("linkedNodes array");
+        assert!(!linked.is_empty());
+        assert!(linked.iter().any(|item| item["relation"] == "fixes"));
+        assert!(parsed["summary"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn test_legacy_edges_check_migration_supports_fixes_and_part_of() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("legacy.brain");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open legacy sqlite");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE nodes (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    node_type TEXT NOT NULL CHECK(node_type IN ('core', 'semantic', 'episodic', 'archive')),
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    strength REAL NOT NULL DEFAULT 1.0,
+                    retention REAL NOT NULL DEFAULT 1.0,
+                    access_count INTEGER NOT NULL DEFAULT 1,
+                    token_estimate INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    last_accessed_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE edges (
+                    source_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    relation TEXT NOT NULL CHECK(relation IN ('relates_to', 'depends_on', 'contradicts', 'derived_from')),
+                    weight REAL NOT NULL DEFAULT 0.5,
+                    fire_count INTEGER NOT NULL DEFAULT 1,
+                    last_fired_at INTEGER NOT NULL,
+                    PRIMARY KEY (source_id, target_id, relation)
+                );
+                "#,
+            )
+            .expect("seed legacy schema");
+        }
+
+        let db = BrainDatabase::open(&db_path).expect("open and migrate legacy db");
+        let edge = queries::link_nodes(&db, "core-architecture", "sem-sqlite-vec", EdgeRelation::Fixes)
+            .expect("insert fixes edge after migration");
+        assert_eq!(edge.relation, EdgeRelation::Fixes);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_delete_node_preserves_remaining_vector_and_fts_indices() {
+        let db = BrainDatabase::open_in_memory().expect("in-memory db");
+        let before_snapshot = queries::load_graph_snapshot(&db).expect("initial snapshot");
+        let initial_count = before_snapshot.nodes.len() as i64;
+
+        let committed = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Ephemeral Delete Probe".to_string(),
+                content: "Unique marker ephemeral_delete_probe_xyz for SQLite vector and FTS5 test"
+                    .to_string(),
+                node_type: NodeType::Episodic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("commit temporary node");
+
+        queries::delete_node(&db, &committed.node.id).expect("delete temporary node");
+
+        // Verify indices remain populated for all remaining nodes and cleared for the deleted node
+        db.with_conn(|conn| {
+            let vec_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM vec_nodes", [], |row| row.get(0))
+                    .expect("count vec_nodes");
+            let fts_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM fts_nodes", [], |row| row.get(0))
+                    .expect("count fts_nodes");
+            assert_eq!(vec_count, initial_count);
+            assert_eq!(fts_count, initial_count);
+
+            let deleted_vec: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM vec_nodes WHERE node_id = ?1",
+                    [&committed.node.id],
+                    |row| row.get(0),
+                )
+                .expect("check deleted vec_nodes");
+            let deleted_fts: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM fts_nodes WHERE node_id = ?1",
+                    [&committed.node.id],
+                    |row| row.get(0),
+                )
+                .expect("check deleted fts_nodes");
+            assert_eq!(deleted_vec, 0);
+            assert_eq!(deleted_fts, 0);
+
+            // Verify direct FTS5 MATCH still finds surviving nodes
+            let fts_hit: String = conn
+                .query_row(
+                    "SELECT node_id FROM fts_nodes WHERE fts_nodes MATCH 'FTS5' LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("fts5 search after delete");
+            assert_ne!(fts_hit, committed.node.id);
+            Ok(())
+        })
+        .expect("verify db index tables");
+
+        // Verify direct vector KNN query still finds surviving nodes
+        let query_vec = db
+            .embedder()
+            .embed_text("SQLite sqlite-vec FTS5")
+            .expect("embed query");
+        let query_bytes: Vec<u8> = query_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        db.with_conn(|conn| {
+            let knn_hit: String = conn
+                .query_row(
+                    "SELECT node_id FROM vec_nodes WHERE embedding MATCH ?1 AND k = 1 ORDER BY distance",
+                    [query_bytes],
+                    |row| row.get(0),
+                )
+                .expect("vector knn search after delete");
+            assert_ne!(knn_hit, committed.node.id);
+            Ok(())
+        })
+        .expect("verify vector knn");
+
+        // Verify hybrid recall still surfaces surviving nodes and excludes the deleted node
+        let recall = queries::hybrid_recall(&db, "sqlite-vec FTS5", 4, 0.05)
+            .expect("hybrid recall after delete");
+        assert!(recall.matched_node_ids.iter().any(|id| id == "sem-sqlite-vec"));
+        assert!(!recall
+            .matched_node_ids
+            .iter()
+            .any(|id| id == &committed.node.id));
     }
 }

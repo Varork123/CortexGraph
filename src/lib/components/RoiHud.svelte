@@ -22,8 +22,20 @@
     <div>
       <div class="flex items-center gap-2">
         <h1 class="text-sm font-semibold tracking-tight text-slate-100">CortexGraph</h1>
-        <span class="rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-          {brainStore.isBackendConnected ? 'Tauri IPC' : 'Preview'}
+        <span
+          class="flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-[10px] {brainStore.isBackendConnected
+            ? 'bg-emerald-500/10 text-emerald-300 ring-1 ring-emerald-500/25'
+            : 'bg-amber-500/10 text-amber-300 ring-1 ring-amber-500/25'}"
+          title={brainStore.isBackendConnected
+            ? 'Локальный движок SQLite + Named Pipe IPC активен'
+            : 'Предпросмотр UI без Tauri backend'}
+        >
+          <span
+            class="h-1.5 w-1.5 rounded-full {brainStore.isBackendConnected
+              ? 'bg-emerald-400'
+              : 'bg-amber-400'}"
+          ></span>
+          {brainStore.isBackendConnected ? 'IPC активен' : 'Offline Preview'}
         </span>
         <button
           type="button"
@@ -93,16 +105,19 @@
     <button
       type="button"
       onclick={() => (showMcpModal = true)}
-      class="flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/20"
+      class="flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition {brainStore.mcpConnectedCount > 0
+        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
+        : 'border-cyan-500/30 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'}"
+      title="Честная проверка конфигов MCP-клиентов и управление подключением"
     >
       <span
         class="h-2 w-2 rounded-full {brainStore.mcpConnectedCount > 0
           ? 'bg-emerald-400'
           : 'bg-amber-400'}"
       ></span>
-      Подключить агентов (MCP)
+      MCP-агенты
       {#if brainStore.mcpSummary}
-        <span class="font-mono text-[10px] text-cyan-300/90">
+        <span class="font-mono text-[10px] opacity-90">
           {brainStore.mcpConnectedCount}/{brainStore.mcpSummary.clients.length}
         </span>
       {/if}

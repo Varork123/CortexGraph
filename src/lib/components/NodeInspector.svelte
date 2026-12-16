@@ -3,7 +3,14 @@
   import type { EdgeRelation, NodeRevisionRecord, NodeType } from '../types/graph';
 
   const NODE_TYPES: NodeType[] = ['core', 'semantic', 'episodic', 'archive'];
-  const RELATIONS: EdgeRelation[] = ['relates_to', 'depends_on', 'derived_from', 'contradicts'];
+  const RELATIONS: EdgeRelation[] = [
+    'relates_to',
+    'part_of',
+    'depends_on',
+    'fixes',
+    'derived_from',
+    'contradicts',
+  ];
 
   let linkTargetId = $state('');
   let linkRelation = $state<EdgeRelation>('relates_to');
@@ -49,6 +56,14 @@
   const linkableNodes = $derived.by(() => {
     if (!node) return [];
     return brainStore.nodes.filter((n) => n.id !== node.id);
+  });
+
+  const quickLinkSuggestions = $derived.by(() => {
+    if (!node) return [];
+    const connectedIds = new Set(connectedEdges.map((c) => c.peerId));
+    return brainStore.nodes
+      .filter((n) => n.id !== node.id && !connectedIds.has(n.id) && n.nodeType !== 'archive')
+      .slice(0, 3);
   });
 
   function handleAddLink(): void {
@@ -148,8 +163,28 @@
 
       <!-- Synapses -->
       <div class="space-y-2">
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
           <span class="text-xs font-medium text-slate-300">Синапсы ({connectedEdges.length})</span>
+          <div class="flex items-center gap-1">
+            {#if linkableNodes.length > 0}
+              <button
+                type="button"
+                onclick={() => brainStore.startCanvasLink(node.id, linkRelation)}
+                class="rounded-md bg-cyan-500/15 px-2 py-0.5 text-[10px] font-medium text-cyan-300 ring-1 ring-cyan-500/30 transition hover:bg-cyan-500/25"
+                title="Выберите второй узел на графе в один клик"
+              >
+                {brainStore.linkingFromNodeId === node.id ? 'Выберите узел...' : 'Связать кликом'}
+              </button>
+            {/if}
+            <button
+              type="button"
+              onclick={() => brainStore.requestAddNeuronForm(true)}
+              class="rounded-md bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-200 transition hover:bg-slate-700"
+              title="Создать новый нейрон, сразу привязанный к этому"
+            >
+              + Связанный
+            </button>
+          </div>
         </div>
 
         {#if connectedEdges.length > 0}
@@ -220,6 +255,22 @@
             >
               +
             </button>
+          </div>
+        {/if}
+
+        {#if quickLinkSuggestions.length > 0}
+          <div class="flex flex-wrap items-center gap-1 pt-0.5">
+            <span class="text-[10px] text-slate-500">Быстро связать:</span>
+            {#each quickLinkSuggestions as candidate}
+              <button
+                type="button"
+                onclick={() => brainStore.linkNodes(node.id, candidate.id, linkRelation)}
+                class="max-w-36 truncate rounded-md border border-slate-800 bg-[#06080d] px-1.5 py-0.5 text-[10px] text-slate-300 transition hover:border-cyan-500/40 hover:text-cyan-200"
+                title="Связать с «{candidate.title}» ({linkRelation})"
+              >
+                + {candidate.title}
+              </button>
+            {/each}
           </div>
         {/if}
       </div>

@@ -1,10 +1,12 @@
 import type {
+  AgentActivityEvent,
   CartridgeRegistrySummary,
   ContradictionFlag,
   CreateNodeInput,
   EdgeRelation,
   GraphSnapshot,
   LayerFilter,
+  LinkedNodeSummary,
   McpClientStatus,
   McpInstallSummary,
   MemoryEdge,
@@ -27,6 +29,7 @@ const ARCHIVE_RETENTION_THRESHOLD = 0.25;
 interface CommitNodeResult {
   node: MemoryNode;
   createdEdges: MemoryEdge[];
+  linkedNodes?: LinkedNodeSummary[];
   potentialContradictions: string[];
   contradictionFlags: ContradictionFlag[];
 }
@@ -37,12 +40,15 @@ interface SynapsePulsePayload {
   activatedEdgeKeys: string[];
   estimatedTokensSaved: number;
   hits?: RecallTraceHit[];
+  source?: string;
 }
 
 interface NodeCommittedEventPayload {
   node: MemoryNode;
+  linkedNodes?: LinkedNodeSummary[];
   potentialContradictions: string[];
   contradictionFlags?: ContradictionFlag[];
+  source?: string;
 }
 
 function isTauriRuntime(): boolean {
@@ -126,11 +132,18 @@ class BrainStore {
   lastSleepAt = $state<number | null>(null);
   lastSleepReport = $state<SleepReport | null>(null);
   lastRecallSummary = $state<string>('');
+  lastCommitSummary = $state<string>('');
   cartridgeStatus = $state<string>('');
   cartridgeRegistry = $state<CartridgeRegistrySummary | null>(null);
   mcpSummary = $state<McpInstallSummary | null>(null);
   isSleeping = $state<boolean>(false);
   isBackendConnected = $state<boolean>(isTauriRuntime());
+  linkingFromNodeId = $state<string | null>(null);
+  linkingRelation = $state<EdgeRelation>('relates_to');
+  addFormRequestNonce = $state<number>(0);
+  addFormPreferLinked = $state<boolean>(false);
+  agentActivity = $state<AgentActivityEvent | null>(null);
+  agentActivityLog = $state<AgentActivityEvent[]>([]);
 
   selectedNode = $derived.by<MemoryNode | null>(() => {
     if (!this.selectedNodeId) return null;
@@ -152,7 +165,21 @@ class BrainStore {
 
   mcpConnectedCount = $derived.by<number>(() => {
     if (!this.mcpSummary) return 0;
-    return this.mcpSummary.clients.filter((c) => c.installed).length;
+    return this.mcpSummary.clients.filter((c) => c.connected).length;
+  });
+
+  layerCounts = $derived.by<Record<LayerFilter, number>>(() => {
+    const counts: Record<LayerFilter, number> = {
+      all: this.nodes.length,
+      core: 0,
+      semantic: 0,
+      episodic: 0,
+      archive: 0,
+    };
+    for (const node of this.nodes) {
+      counts[node.nodeType] += 1;
+    }
+    return counts;
   });
 
   metrics = $derived.by<RoiMetrics>(() => {
@@ -182,6 +209,7 @@ class BrainStore {
   });
 
   private baseRetentions = new Map<string, number>();
+  private agentActivityTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     for (const node of this.nodes) {
@@ -192,15 +220,47 @@ class BrainStore {
     }
   }
 
+  private pushAgentActivity(
+    kind: AgentActivityEvent['kind'],
+    title: string,
+    detail: string
+  ): void {
+    const evt: AgentActivityEvent = {
+      id: `act-${crypto.randomUUID().slice(0, 8)}`,
+      kind,
+      title,
+      detail,
+      timestamp: Date.now(),
+    };
+    this.agentActivity = evt;
+    this.agentActivityLog = [evt, ...this.agentActivityLog].slice(0, 8);
+    if (this.agentActivityTimer) {
+      clearTimeout(this.agentActivityTimer);
+    }
+    this.agentActivityTimer = setTimeout(() => {
+      if (this.agentActivity?.id === evt.id) {
+        this.agentActivity = null;
+      }
+    }, 8000);
+  }
+
+  dismissAgentActivity(): void {
+    this.agentActivity = null;
+  }
+
   private resetTransientUiState(nextSelectedId: string | null): void {
     this.highlightedNodeIds = [];
     this.contradictionNodeIds = [];
     this.latestContradictionFlags = [];
     this.lastRecallTrace = null;
     this.lastRecallSummary = '';
+    this.lastCommitSummary = '';
     this.lastSleepReport = null;
     this.idleDaysSimulation = 0;
     this.pulses = [];
+    this.layerFilter = 'all';
+    this.canvasSearch = '';
+    this.linkingFromNodeId = null;
     this.selectedNodeId = nextSelectedId;
   }
 
@@ -308,12 +368,28 @@ class BrainStore {
       await Promise.all([this.refreshMcpStatus(), this.refreshCartridges()]);
 
       await listen<SynapsePulsePayload>('synapse_pulse', (event) => {
+        const source = event.payload.source || 'mcp';
+        if (source !== 'mcp') {
+          return;
+        }
         this.highlightedNodeIds = event.payload.matchedNodeIds;
         if (event.payload.estimatedTokensSaved > 0) {
           this.tokensSaved += event.payload.estimatedTokensSaved;
           this.recallsCount += 1;
         }
-        if (event.payload.query && event.payload.query !== 'reinforce' && event.payload.query !== 'wal-sync') {
+        if (event.payload.query === 'reinforce') {
+          this.pushAgentActivity(
+            'reinforce',
+            'Агент укрепил память',
+            `Подкреплено нейронов: ${event.payload.matchedNodeIds.length}`
+          );
+        } else if (event.payload.query === 'wal-sync') {
+          this.pushAgentActivity(
+            'recall',
+            'Синхронизация внешней базы',
+            `Обновлено нейронов: ${event.payload.matchedNodeIds.length}`
+          );
+        } else if (event.payload.query) {
           this.recordTrace(
             event.payload.query,
             'mcp',
@@ -322,14 +398,23 @@ class BrainStore {
             event.payload.estimatedTokensSaved,
             event.payload.hits
           );
+          this.pushAgentActivity(
+            'recall',
+            `Агент читает память: «${event.payload.query}»`,
+            event.payload.matchedNodeIds.length > 0
+              ? `Найдено ${event.payload.matchedNodeIds.length} узл. · сэкономлено ~${event.payload.estimatedTokensSaved} ток.`
+              : 'Совпадений не найдено'
+          );
         }
         this.emitPulsesForNodes(event.payload.matchedNodeIds);
       });
 
       await listen<NodeCommittedEventPayload>('brain://node-committed', (event) => {
         const committed = event.payload.node;
+        const linked = event.payload.linkedNodes ?? [];
         const contradictions = event.payload.potentialContradictions ?? [];
         const flags = event.payload.contradictionFlags ?? [];
+        const source = event.payload.source || 'mcp';
         if (contradictions.length > 0) {
           this.contradictionNodeIds = Array.from(
             new Set([...this.contradictionNodeIds, committed.id, ...contradictions])
@@ -338,10 +423,27 @@ class BrainStore {
         if (flags.length > 0) {
           this.latestContradictionFlags = flags;
         }
-        this.highlightedNodeIds = [committed.id];
-        void this.refreshFromTauri().then(() => {
-          this.emitPulsesForNodes([committed.id]);
-        });
+        if (source === 'mcp') {
+          this.highlightedNodeIds = [committed.id, ...linked.map((l) => l.id)];
+          if (flags.length > 0) {
+            this.pushAgentActivity(
+              'contradiction',
+              `Агент зафиксировал противоречие: «${committed.title}»`,
+              flags[0]?.reason ?? 'Проверьте историю ревизий'
+            );
+          } else {
+            this.pushAgentActivity(
+              'commit',
+              `Агент записал нейрон: «${committed.title}»`,
+              linked.length > 0
+                ? `Авто-связано с ${linked.length} узл.: ${linked.map((l) => l.title).slice(0, 2).join(', ')}`
+                : `Тип: ${committed.nodeType}`
+            );
+          }
+          void this.refreshFromTauri().then(() => {
+            this.emitPulsesForNodes([committed.id]);
+          });
+        }
       });
 
       await listen<string[]>('brain://contradiction-detected', (event) => {
@@ -353,7 +455,8 @@ class BrainStore {
       await listen<GraphSnapshot>('brain://graph-synced', (event) => {
         this.applySnapshot(event.payload);
       });
-    } catch {
+    } catch (err) {
+      console.error('Failed to hydrate Tauri backend:', err);
       this.isBackendConnected = false;
       if (this.nodes.length === 0) {
         const seed = createPreviewSeedData();
@@ -366,6 +469,28 @@ class BrainStore {
 
   selectNode(id: string | null): void {
     this.selectedNodeId = id;
+  }
+
+  startCanvasLink(sourceId: string, relation: EdgeRelation = 'relates_to'): void {
+    this.linkingFromNodeId = sourceId;
+    this.linkingRelation = relation;
+  }
+
+  cancelCanvasLink(): void {
+    this.linkingFromNodeId = null;
+  }
+
+  async completeCanvasLink(targetId: string): Promise<void> {
+    const sourceId = this.linkingFromNodeId;
+    const relation = this.linkingRelation;
+    this.linkingFromNodeId = null;
+    if (!sourceId || sourceId === targetId) return;
+    await this.linkNodes(sourceId, targetId, relation);
+  }
+
+  requestAddNeuronForm(preferLinkedToSelected = false): void {
+    this.addFormPreferLinked = preferLinkedToSelected;
+    this.addFormRequestNonce += 1;
   }
 
   setLayerFilter(filter: LayerFilter): void {
@@ -399,6 +524,14 @@ class BrainStore {
         );
         this.latestContradictionFlags = result.contradictionFlags ?? [];
       }
+      const linked = result.linkedNodes ?? [];
+      this.lastCommitSummary =
+        linked.length > 0
+          ? `Создано «${result.node.title}» · связей: ${linked.length} (${linked
+              .map((l) => `${l.title} [${l.relation}]`)
+              .slice(0, 2)
+              .join(', ')})`
+          : `Создан нейрон «${result.node.title}»`;
       await this.refreshFromTauri();
       this.selectedNodeId = result.node.id;
       for (const edge of result.createdEdges) {
@@ -692,6 +825,14 @@ class BrainStore {
     return updated;
   }
 
+  async uninstallMcpClient(clientId: string): Promise<McpClientStatus | null> {
+    if (!this.isBackendConnected) return null;
+    const { invoke } = await import('@tauri-apps/api/core');
+    const updated = await invoke<McpClientStatus>('uninstall_mcp_client', { clientId });
+    await this.refreshMcpStatus();
+    return updated;
+  }
+
   async installAllMcpClients(): Promise<void> {
     if (!this.isBackendConnected) return;
     const { invoke } = await import('@tauri-apps/api/core');
@@ -703,6 +844,19 @@ class BrainStore {
     if (!this.isBackendConnected) return;
     const { invoke } = await import('@tauri-apps/api/core');
     this.cartridgeRegistry = await invoke<CartridgeRegistrySummary>('list_brain_cartridges');
+  }
+
+  async bindCartridgeProject(cartridgePath: string, projectPath: string | null): Promise<void> {
+    if (!this.isBackendConnected) return;
+    const { invoke } = await import('@tauri-apps/api/core');
+    this.cartridgeRegistry = await invoke<CartridgeRegistrySummary>('bind_cartridge_project', {
+      cartridgePath,
+      projectPath,
+    });
+    await this.refreshMcpStatus();
+    this.cartridgeStatus = projectPath
+      ? `Привязана папка: ${projectPath.split(/[\\/]/).pop() ?? projectPath}`
+      : 'Привязка папки снята';
   }
 
   async createCartridge(name: string, seedStarter = false): Promise<void> {

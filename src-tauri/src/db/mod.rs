@@ -84,11 +84,19 @@ impl BrainDatabase {
                 DELETE FROM nodes;
                 DELETE FROM fts_nodes;
                 DELETE FROM meta;
-                INSERT INTO meta (key, value) VALUES ('tokens_saved', '0');
-                INSERT INTO meta (key, value) VALUES ('recalls_count', '0');
                 "#,
             )
             .map_err(|err| DbError::QueryFailed(err.to_string()))?;
+
+            if !seed_starter {
+                tx.execute_batch(
+                    r#"
+                    INSERT INTO meta (key, value) VALUES ('tokens_saved', '0');
+                    INSERT INTO meta (key, value) VALUES ('recalls_count', '0');
+                    "#,
+                )
+                .map_err(|err| DbError::QueryFailed(err.to_string()))?;
+            }
 
             tx.commit()
                 .map_err(|err| DbError::QueryFailed(err.to_string()))?;
@@ -135,6 +143,7 @@ impl BrainDatabase {
     ) -> Result<Self, DbError> {
         conn.execute_batch(schema::SCHEMA_SQL)
             .map_err(|err| DbError::MigrationFailed(err.to_string()))?;
+        migrate_edges_relation_check(&conn)?;
 
         let embedder = LocalEmbedder::new()?;
         let db = Self {
@@ -206,4 +215,51 @@ fn register_sqlite_vec() {
         > = Some(std::mem::transmute(sqlite_vec::sqlite3_vec_init as *const ()));
         sqlite3_auto_extension(init_fn);
     });
+}
+
+fn migrate_edges_relation_check(conn: &Connection) -> Result<(), DbError> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'edges'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+
+    let Some(sql) = table_sql else {
+        return Ok(());
+    };
+
+    if sql.contains("'part_of'") && sql.contains("'fixes'") {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        r#"
+        PRAGMA foreign_keys = OFF;
+        BEGIN IMMEDIATE;
+        CREATE TABLE edges_migrated (
+            source_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            relation TEXT NOT NULL CHECK(relation IN ('relates_to', 'part_of', 'depends_on', 'fixes', 'contradicts', 'derived_from')),
+            weight REAL NOT NULL DEFAULT 0.5,
+            fire_count INTEGER NOT NULL DEFAULT 1,
+            last_fired_at INTEGER NOT NULL,
+            PRIMARY KEY (source_id, target_id, relation),
+            FOREIGN KEY (source_id) REFERENCES nodes(id) ON DELETE CASCADE,
+            FOREIGN KEY (target_id) REFERENCES nodes(id) ON DELETE CASCADE
+        );
+        INSERT INTO edges_migrated (source_id, target_id, relation, weight, fire_count, last_fired_at)
+        SELECT source_id, target_id, relation, weight, fire_count, last_fired_at FROM edges;
+        DROP TABLE edges;
+        ALTER TABLE edges_migrated RENAME TO edges;
+        CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
+        CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+        "#,
+    )
+    .map_err(|err| DbError::MigrationFailed(format!("edges relation migration failed: {err}")))?;
+
+    Ok(())
 }

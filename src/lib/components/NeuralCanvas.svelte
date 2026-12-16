@@ -38,6 +38,8 @@
   let width = $state(900);
   let height = $state(640);
   let hoveredNodeId = $state<string | null>(null);
+  let pointerX = $state<number>(0);
+  let pointerY = $state<number>(0);
   let traceExpanded = $state(true);
 
   const simMap = new Map<string, GraphNodeSim>();
@@ -218,6 +220,8 @@
       if (!a || !b) continue;
 
       const isContradiction = edge.relation === 'contradicts';
+      const isFixes = edge.relation === 'fixes';
+      const isPartOf = edge.relation === 'part_of';
       const isActive =
         edge.sourceId === selectedId ||
         edge.targetId === selectedId ||
@@ -237,11 +241,41 @@
           : 0.7 + edge.weight * 1.1;
       ctx.strokeStyle = isContradiction
         ? 'rgba(244, 63, 94, 0.72)'
-        : isActive
-          ? `rgba(56, 189, 248, ${0.35 + edge.weight * 0.45})`
-          : `rgba(148, 163, 184, ${0.12 + edge.weight * 0.22})`;
+        : isFixes
+          ? isActive
+            ? `rgba(16, 185, 129, ${0.45 + edge.weight * 0.45})`
+            : `rgba(16, 185, 129, ${0.2 + edge.weight * 0.25})`
+          : isPartOf
+            ? isActive
+              ? `rgba(167, 139, 250, ${0.45 + edge.weight * 0.45})`
+              : `rgba(167, 139, 250, ${0.18 + edge.weight * 0.25})`
+            : isActive
+              ? `rgba(56, 189, 248, ${0.35 + edge.weight * 0.45})`
+              : `rgba(148, 163, 184, ${0.12 + edge.weight * 0.22})`;
       ctx.stroke();
       ctx.restore();
+    }
+
+    // Draw interactive canvas linking preview line
+    if (brainStore.linkingFromNodeId) {
+      const srcSim = simMap.get(brainStore.linkingFromNodeId);
+      if (srcSim) {
+        const hoverSim = hoveredNodeId ? simMap.get(hoveredNodeId) : null;
+        const tx = hoverSim ? hoverSim.x : pointerX;
+        const ty = hoverSim ? hoverSim.y : pointerY;
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash([6, 4]);
+        ctx.moveTo(srcSim.x, srcSim.y);
+        ctx.lineTo(tx, ty);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.8)';
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(srcSim.x, srcSim.y, srcSim.radius + 9, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // Draw traveling synapse pulses
@@ -363,6 +397,8 @@
 
   function handlePointerDown(event: PointerEvent): void {
     const { x, y } = getCanvasCoords(event);
+    pointerX = x;
+    pointerY = y;
     const hit = findVisibleNodeAt(x, y);
     pointerMoved = false;
     if (hit) {
@@ -370,6 +406,8 @@
       dragOffsetX = hit.x - x;
       dragOffsetY = hit.y - y;
       canvasEl?.setPointerCapture(event.pointerId);
+    } else if (brainStore.linkingFromNodeId) {
+      brainStore.cancelCanvasLink();
     } else {
       brainStore.selectNode(null);
     }
@@ -377,6 +415,8 @@
 
   function handlePointerMove(event: PointerEvent): void {
     const { x, y } = getCanvasCoords(event);
+    pointerX = x;
+    pointerY = y;
     if (draggingId) {
       const sim = simMap.get(draggingId);
       if (sim) {
@@ -394,7 +434,11 @@
   function handlePointerUp(event: PointerEvent): void {
     if (draggingId) {
       if (!pointerMoved) {
-        brainStore.selectNode(draggingId);
+        if (brainStore.linkingFromNodeId && draggingId !== brainStore.linkingFromNodeId) {
+          void brainStore.completeCanvasLink(draggingId);
+        } else {
+          brainStore.selectNode(draggingId);
+        }
       }
       draggingId = null;
       if (canvasEl?.hasPointerCapture(event.pointerId)) {
@@ -422,7 +466,15 @@
     };
     rafId = requestAnimationFrame(loop);
 
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && brainStore.linkingFromNodeId) {
+        brainStore.cancelCanvasLink();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
     return () => {
+      window.removeEventListener('keydown', onKeyDown);
       observer.disconnect();
       cancelAnimationFrame(rafId);
     };
@@ -453,6 +505,9 @@
             : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
         >
           {filter.label}
+          <span class="ml-0.5 font-mono text-[10px] opacity-70">
+            {brainStore.layerCounts[filter.id]}
+          </span>
         </button>
       {/each}
     </div>
@@ -482,6 +537,74 @@
       {/if}
     </div>
   </div>
+
+  {#if brainStore.linkingFromNodeId}
+    <div
+      class="absolute left-1/2 top-16 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-xl border border-cyan-400/50 bg-[#0c101a]/95 px-3.5 py-2 text-xs text-cyan-100 shadow-xl backdrop-blur-md"
+    >
+      <span class="h-2 w-2 animate-pulse rounded-full bg-cyan-400"></span>
+      <span>
+        Кликните второй нейрон на графе для связи
+        <code class="rounded bg-slate-800 px-1 py-0.5 font-mono text-[11px] text-cyan-300">
+          {brainStore.linkingRelation}
+        </code>
+      </span>
+      <button
+        type="button"
+        onclick={() => brainStore.cancelCanvasLink()}
+        class="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
+      >
+        Отмена (Esc)
+      </button>
+    </div>
+  {/if}
+
+  {#if brainStore.visibleNodes.length === 0}
+    <div class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6">
+      <div
+        class="pointer-events-auto max-w-md rounded-2xl border border-slate-800 bg-[#0c101a]/92 p-5 text-center shadow-2xl backdrop-blur-md space-y-3"
+      >
+        {#if brainStore.nodes.length > 0}
+          <p class="text-sm font-semibold text-slate-100">
+            В слое «{brainStore.layerFilter}» пока нет нейронов
+          </p>
+          <p class="text-xs text-slate-400">
+            Всего в активном мозге {brainStore.nodes.length} узл. Переключите фильтр на all, чтобы увидеть весь граф.
+          </p>
+          <button
+            type="button"
+            onclick={() => brainStore.setLayerFilter('all')}
+            class="rounded-xl bg-cyan-500 px-4 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400"
+          >
+            Показать все ({brainStore.nodes.length})
+          </button>
+        {:else}
+          <p class="text-sm font-semibold text-slate-100">
+            База {brainStore.activeBrainName} пока пуста
+          </p>
+          <p class="text-xs text-slate-400">
+            Создайте первый нейрон вручную или загрузите стартовый граф знаний CortexGraph.
+          </p>
+          <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onclick={() => brainStore.resetActiveBrain(true)}
+              class="rounded-xl bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400"
+            >
+              Загрузить стартовый граф
+            </button>
+            <button
+              type="button"
+              onclick={() => brainStore.requestAddNeuronForm(false)}
+              class="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-800"
+            >
+              + Создать нейрон
+            </button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
 
   <!-- Thought Debugger / Recall Trace Overlay -->
   {#if brainStore.lastRecallTrace}

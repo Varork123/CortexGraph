@@ -8,10 +8,41 @@
 
   let { open, onclose }: Props = $props();
   let newName = $state('');
-  let seedOnCreate = $state(false);
+  let seedOnCreate = $state(true);
   let busy = $state(false);
   let confirmReset = $state<'none' | 'blank' | 'starter'>('none');
   let errorMsg = $state('');
+
+  async function handleBindProject(cartridgePath: string): Promise<void> {
+    busy = true;
+    errorMsg = '';
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: 'Выберите папку проекта для авто-выбора этого .brain в MCP',
+      });
+      if (!selected || Array.isArray(selected)) return;
+      await brainStore.bindCartridgeProject(cartridgePath, selected);
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleUnbindProject(cartridgePath: string): Promise<void> {
+    busy = true;
+    errorMsg = '';
+    try {
+      await brainStore.bindCartridgeProject(cartridgePath, null);
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   $effect(() => {
     if (open) {
@@ -35,7 +66,7 @@
     try {
       await brainStore.createCartridge(newName.trim(), seedOnCreate);
       newName = '';
-      seedOnCreate = false;
+      seedOnCreate = true;
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
@@ -186,12 +217,38 @@
                     <p class="mt-0.5 truncate font-mono text-[10px] text-slate-400" title={item.path}>
                       {item.path}
                     </p>
+                    {#if item.projectPath}
+                      <p class="mt-0.5 truncate font-mono text-[10px] text-emerald-300/90" title={item.projectPath}>
+                        Проект: {item.projectPath}
+                      </p>
+                    {/if}
                   </div>
 
-                  <div class="flex shrink-0 items-center gap-3">
+                  <div class="flex shrink-0 items-center gap-2">
                     <div class="text-right font-mono text-[11px] text-slate-400">
                       <span class="text-slate-200">{item.nodeCount}</span> узл. · {formatBytes(item.sizeBytes)}
                     </div>
+                    {#if item.projectPath}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onclick={() => handleUnbindProject(item.path)}
+                        class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800"
+                        title="Отвязать папку проекта"
+                      >
+                        Отвязать папку
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        disabled={busy || !item.exists}
+                        onclick={() => handleBindProject(item.path)}
+                        class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+                        title="Привязать папку проекта, чтобы MCP автоматически использовал этот мозг"
+                      >
+                        Папка...
+                      </button>
+                    {/if}
                     {#if !item.isActive}
                       <button
                         type="button"

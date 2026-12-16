@@ -122,8 +122,15 @@ pub struct McpClientStatus {
     pub name: String,
     pub config_path: String,
     pub config_exists: bool,
+    pub client_dir_exists: bool,
     pub installed: bool,
     pub up_to_date: bool,
+    pub connected: bool,
+    pub configured_command: Option<String>,
+    pub configured_binary_exists: bool,
+    pub configured_is_debug: bool,
+    pub has_mcp_stdio_arg: bool,
+    pub created_from_scratch: bool,
     pub snippet_json: String,
 }
 
@@ -131,14 +138,96 @@ pub struct McpClientStatus {
 #[serde(rename_all = "camelCase")]
 pub struct McpInstallSummary {
     pub binary_path: String,
+    pub is_debug_binary: bool,
+    pub release_binary_available: bool,
+    pub active_brain_path: String,
+    pub active_project_path: Option<String>,
     pub clients: Vec<McpClientStatus>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BinaryResolution {
+    pub binary_path: String,
+    pub is_debug_binary: bool,
+    pub release_binary_available: bool,
+}
+
+pub fn is_debug_path(path_str: &str) -> bool {
+    let norm = path_str.replace('\\', "/").to_lowercase();
+    norm.contains("/target/debug/")
+}
+
+fn normalize_exe_path(p: &str) -> String {
+    let norm = p.trim().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        norm.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+pub fn resolve_binary_info() -> BinaryResolution {
+    let exe_name = if cfg!(windows) {
+        "cortexgraph.exe"
+    } else {
+        "cortexgraph"
+    };
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        let current_str = current_exe.display().to_string();
+
+        // Check for a release sibling binary when running from target/debug (or cargo test deps)
+        let mut search_ancestor = current_exe.parent();
+        for _ in 0..3 {
+            let Some(dir) = search_ancestor else {
+                break;
+            };
+            if dir.file_name().and_then(|n| n.to_str()) == Some("target") {
+                let release_candidate = dir.join("release").join(exe_name);
+                if release_candidate.is_file() {
+                    return BinaryResolution {
+                        binary_path: release_candidate.display().to_string(),
+                        is_debug_binary: false,
+                        release_binary_available: true,
+                    };
+                }
+            }
+            search_ancestor = dir.parent();
+        }
+
+        // Fallback: check local repo src-tauri/target/release during tests/dev
+        let repo_release = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("release")
+            .join(exe_name);
+        if repo_release.is_file() {
+            return BinaryResolution {
+                binary_path: repo_release.display().to_string(),
+                is_debug_binary: false,
+                release_binary_available: true,
+            };
+        }
+
+        let is_dbg = is_debug_path(&current_str) || cfg!(debug_assertions);
+        return BinaryResolution {
+            binary_path: current_str,
+            is_debug_binary: is_dbg,
+            release_binary_available: !is_dbg,
+        };
+    }
+
+    BinaryResolution {
+        binary_path: exe_name.to_string(),
+        is_debug_binary: cfg!(debug_assertions),
+        release_binary_available: !cfg!(debug_assertions),
+    }
+}
+
 pub fn resolve_cortexgraph_binary_path() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "cortexgraph.exe".to_string())
+    resolve_binary_info().binary_path
 }
 
 /// Generates a compact JSON-RPC MCP entry for agent client configuration files.
@@ -171,40 +260,79 @@ pub fn inspect_client_at_path(
     path: &Path,
     binary_path: &str,
 ) -> McpClientStatus {
+    inspect_client_internal(client, path, binary_path, false)
+}
+
+fn inspect_client_internal(
+    client: SupportedClient,
+    path: &Path,
+    binary_path: &str,
+    just_created_from_scratch: bool,
+) -> McpClientStatus {
     let config_exists = path.exists();
+    let client_dir_exists = path.parent().is_some_and(|p| p.exists());
     let mut installed = false;
     let mut up_to_date = false;
+    let mut configured_command: Option<String> = None;
+    let mut configured_binary_exists = false;
+    let mut configured_is_debug = false;
+    let mut has_mcp_stdio_arg = false;
+    let mut synthetic_only_cortexgraph = false;
 
     if config_exists {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) {
                 if let Some(Value::Object(servers)) = root.get(client.servers_key()) {
                     if let Some(Value::Object(entry)) = servers.get("cortexgraph") {
-                        installed = true;
-                        let cmd_matches = entry
+                        configured_command = entry
                             .get("command")
                             .and_then(Value::as_str)
-                            .is_some_and(|c| c == binary_path);
-                        let args_match = entry
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+
+                        has_mcp_stdio_arg = entry
                             .get("args")
                             .and_then(Value::as_array)
                             .is_some_and(|arr| {
                                 arr.iter().any(|v| v.as_str() == Some("--mcp-stdio"))
                             });
-                        up_to_date = cmd_matches && args_match;
+
+                        if let Some(ref cmd) = configured_command {
+                            configured_binary_exists = Path::new(cmd).is_file();
+                            configured_is_debug = is_debug_path(cmd);
+                        }
+
+                        installed = configured_command.is_some() && has_mcp_stdio_arg;
+                        let cmd_matches = configured_command
+                            .as_deref()
+                            .is_some_and(|c| normalize_exe_path(c) == normalize_exe_path(binary_path));
+                        up_to_date = installed && cmd_matches;
+
+                        synthetic_only_cortexgraph =
+                            root.len() == 1 && servers.len() == 1 && servers.contains_key("cortexgraph");
                     }
                 }
             }
         }
     }
 
+    let connected = config_exists && installed && up_to_date && configured_binary_exists;
+
     McpClientStatus {
         id: client.id().to_string(),
         name: client.display_name().to_string(),
         config_path: path.display().to_string(),
         config_exists,
+        client_dir_exists,
         installed,
         up_to_date,
+        connected,
+        configured_command,
+        configured_binary_exists,
+        configured_is_debug,
+        has_mcp_stdio_arg,
+        created_from_scratch: just_created_from_scratch || synthetic_only_cortexgraph,
         snippet_json: build_snippet_json(client, binary_path),
     }
 }
@@ -216,7 +344,8 @@ pub fn install_client_at_path(
     path: &Path,
     binary_path: &str,
 ) -> Result<McpClientStatus, InstallerError> {
-    let mut root_obj: Map<String, Value> = if path.exists() {
+    let existed_before = path.exists();
+    let mut root_obj: Map<String, Value> = if existed_before {
         let raw = std::fs::read_to_string(path).map_err(|err| InstallerError::WriteFailed {
             path: path.to_path_buf(),
             reason: err.to_string(),
@@ -282,19 +411,92 @@ pub fn install_client_at_path(
         reason: err.to_string(),
     })?;
 
+    Ok(inspect_client_internal(
+        client,
+        path,
+        binary_path,
+        !existed_before,
+    ))
+}
+
+/// Safely removes `cortexgraph` from a client's JSON config file while keeping all other
+/// servers and top-level settings untouched.
+pub fn uninstall_client_at_path(
+    client: SupportedClient,
+    path: &Path,
+    binary_path: &str,
+) -> Result<McpClientStatus, InstallerError> {
+    if !path.exists() {
+        return Ok(inspect_client_at_path(client, path, binary_path));
+    }
+
+    let raw = std::fs::read_to_string(path).map_err(|err| InstallerError::WriteFailed {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+
+    if raw.trim().is_empty() {
+        return Ok(inspect_client_at_path(client, path, binary_path));
+    }
+
+    let parsed: Value = serde_json::from_str(&raw).map_err(|err| InstallerError::InvalidJson {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    let mut root_obj = match parsed {
+        Value::Object(map) => map,
+        _ => {
+            return Err(InstallerError::InvalidJson {
+                path: path.to_path_buf(),
+                reason: "root JSON value must be an object".to_string(),
+            })
+        }
+    };
+
+    let servers_key = client.servers_key().to_string();
+    if let Some(Value::Object(mut servers_map)) = root_obj.remove(&servers_key) {
+        servers_map.remove("cortexgraph");
+        root_obj.insert(servers_key, Value::Object(servers_map));
+
+        let mut formatted =
+            serde_json::to_string_pretty(&Value::Object(root_obj)).map_err(|err| {
+                InstallerError::WriteFailed {
+                    path: path.to_path_buf(),
+                    reason: err.to_string(),
+                }
+            })?;
+        formatted.push('\n');
+
+        std::fs::write(path, formatted).map_err(|err| InstallerError::WriteFailed {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+    }
+
     Ok(inspect_client_at_path(client, path, binary_path))
 }
 
 pub fn get_all_client_statuses() -> McpInstallSummary {
-    let binary_path = resolve_cortexgraph_binary_path();
+    get_all_client_statuses_with_brain(String::new(), None)
+}
+
+pub fn get_all_client_statuses_with_brain(
+    active_brain_path: String,
+    active_project_path: Option<String>,
+) -> McpInstallSummary {
+    let bin = resolve_binary_info();
     let mut clients = Vec::new();
     for &client in SupportedClient::all() {
         if let Ok(path) = client.config_path() {
-            clients.push(inspect_client_at_path(client, &path, &binary_path));
+            clients.push(inspect_client_at_path(client, &path, &bin.binary_path));
         }
     }
     McpInstallSummary {
-        binary_path,
+        binary_path: bin.binary_path,
+        is_debug_binary: bin.is_debug_binary,
+        release_binary_available: bin.release_binary_available,
+        active_brain_path,
+        active_project_path,
         clients,
     }
 }
@@ -304,6 +506,13 @@ pub fn install_client_by_id(client_id: &str) -> Result<McpClientStatus, Installe
     let path = client.config_path()?;
     let binary_path = resolve_cortexgraph_binary_path();
     install_client_at_path(client, &path, &binary_path)
+}
+
+pub fn uninstall_client_by_id(client_id: &str) -> Result<McpClientStatus, InstallerError> {
+    let client = SupportedClient::from_id(client_id)?;
+    let path = client.config_path()?;
+    let binary_path = resolve_cortexgraph_binary_path();
+    uninstall_client_at_path(client, &path, &binary_path)
 }
 
 pub fn install_all_clients() -> Result<Vec<McpClientStatus>, InstallerError> {

@@ -5,7 +5,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::db::queries::{
     commit_node, hybrid_recall, reinforce_nodes, CommitNodeInput, ContradictionFlag, EdgeRelation,
-    NodeType, RecallResult,
+    LinkedNodeSummary, NodeType, RecallResult,
 };
 use crate::db::BrainDatabase;
 
@@ -38,6 +38,8 @@ pub struct SynapsePulseEvent {
     pub estimated_tokens_saved: u64,
     #[serde(default)]
     pub hits: Vec<TraceHitSummary>,
+    #[serde(default)]
+    pub source: String,
 }
 
 pub trait PulseEmitter: Send + Sync {
@@ -45,8 +47,10 @@ pub trait PulseEmitter: Send + Sync {
     fn emit_node_committed(
         &self,
         node: &crate::db::queries::MemoryNodeRecord,
+        linked_nodes: &[LinkedNodeSummary],
         potential_contradictions: &[String],
         contradiction_flags: &[ContradictionFlag],
+        source: &str,
     );
 }
 
@@ -58,8 +62,10 @@ impl PulseEmitter for NoopPulseEmitter {
     fn emit_node_committed(
         &self,
         _node: &crate::db::queries::MemoryNodeRecord,
+        _linked_nodes: &[LinkedNodeSummary],
         _potential_contradictions: &[String],
         _contradiction_flags: &[ContradictionFlag],
+        _source: &str,
     ) {
     }
 }
@@ -109,42 +115,86 @@ pub fn handle_jsonrpc_value(
             "tools": [
                 {
                     "name": "memory_recall",
-                    "description": "Hybrid RRF search across CortexGraph (vector + FTS5 + 1-2 hop synapse graph) returning compact memory nodes.",
+                    "description": "Search CortexGraph long-term neural memory BEFORE starting a task, making architectural decisions, editing project config, or debugging recurring issues. Uses hybrid RRF (vector embeddings + FTS5 BM25 + 1-2 hop weighted synapse traversal) to return compact, token-efficient project facts, conventions, past bug fixes, and architecture context.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "query": { "type": "string" },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 4 },
-                            "minRetention": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.1 }
+                            "query": {
+                                "type": "string",
+                                "description": "Concise search query describing the current task, module, error, config, or architectural topic."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 20,
+                                "default": 4,
+                                "description": "Maximum number of memory neurons to return (default 4)."
+                            },
+                            "minRetention": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 1.0,
+                                "default": 0.1,
+                                "description": "Minimum Ebbinghaus retention threshold (0.0-1.0). Lower to include older or archived memories."
+                            }
                         },
                         "required": ["query"]
                     }
                 },
                 {
                     "name": "memory_commit",
-                    "description": "Commit a new memory neuron to default.brain, auto-link to similar nodes, and detect potential contradictions.",
+                    "description": "Persist important durable knowledge into CortexGraph when you establish or discover project architecture ('core'), technical rules/configs/conventions ('semantic'), or resolved bugs/root causes/session findings ('episodic'). Automatically embeds the note, finds semantically close neurons, creates typed weighted synapses (relates_to, part_of, depends_on, fixes, contradicts), preserves revision history on conflicts, and returns the created links.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "title": { "type": "string" },
-                            "content": { "type": "string" },
-                            "nodeType": { "type": "string", "enum": ["core", "semantic", "episodic"], "default": "semantic" },
-                            "pinned": { "type": "boolean", "default": false }
+                            "title": {
+                                "type": "string",
+                                "description": "Short, clear title summarizing the decision, rule, config, or bug fix."
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Concise, self-contained Markdown explanation including concrete paths, ports, commands, root causes, or constraints."
+                            },
+                            "nodeType": {
+                                "type": "string",
+                                "enum": ["core", "semantic", "episodic"],
+                                "default": "semantic",
+                                "description": "'core' for foundational architecture/invariants, 'semantic' for technical facts/settings/patterns, 'episodic' for specific bug fixes/events."
+                            },
+                            "pinned": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "Pin critical project rules or configurations so they never decay along the forgetting curve."
+                            },
+                            "linkToId": {
+                                "type": "string",
+                                "description": "Optional existing node ID to explicitly link this new neuron to (in addition to automatic semantic linking)."
+                            },
+                            "relation": {
+                                "type": "string",
+                                "enum": ["relates_to", "part_of", "depends_on", "fixes", "derived_from", "contradicts"],
+                                "description": "Optional preferred edge relation type when linking."
+                            }
                         },
                         "required": ["title", "content"]
                     }
                 },
                 {
                     "name": "memory_reinforce",
-                    "description": "Reinforce useful memory nodes and connected synapses (Ebbinghaus + Hebbian plasticity).",
+                    "description": "Reinforce recalled memory neurons after they proved useful or accurate during the current task. Boosts Ebbinghaus retention back to 100%, increases memory stability S, restores archived nodes if recalled, and strengthens connected Hebbian synapses.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "nodeIds": {
                                 "type": "array",
-                                "items": { "type": "string" }
+                                "items": { "type": "string" },
+                                "description": "IDs of memory neurons that were helpful in solving the task."
                             },
-                            "boost": { "type": "number", "default": 2.5 }
+                            "boost": {
+                                "type": "number",
+                                "default": 2.5,
+                                "description": "Stability boost amount (default 2.5)."
+                            }
                         },
                         "required": ["nodeIds"]
                     }
@@ -209,6 +259,7 @@ fn handle_tools_call(
                 activated_edge_keys: recall.activated_edge_keys.clone(),
                 estimated_tokens_saved: recall.estimated_tokens_saved,
                 hits: trace_hits,
+                source: "mcp".to_string(),
             });
 
             let compact_items: Vec<Value> = recall
@@ -254,6 +305,16 @@ fn handle_tools_call(
                 _ => NodeType::Semantic,
             };
             let pinned = args.get("pinned").and_then(Value::as_bool);
+            let link_to_id = args
+                .get("linkToId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let relation = args
+                .get("relation")
+                .and_then(Value::as_str)
+                .and_then(|s| EdgeRelation::from_db(s).ok());
 
             let result = commit_node(
                 db,
@@ -262,16 +323,18 @@ fn handle_tools_call(
                     content,
                     node_type,
                     pinned,
-                    link_to_id: None,
-                    relation: Some(EdgeRelation::RelatesTo),
+                    link_to_id,
+                    relation,
                 },
             )
             .map_err(|e| (-32000, e.to_string()))?;
 
             emitter.emit_node_committed(
                 &result.node,
+                &result.linked_nodes,
                 &result.potential_contradictions,
                 &result.contradiction_flags,
+                "mcp",
             );
             if !result.created_edges.is_empty() {
                 let edge_keys: Vec<String> = result
@@ -285,12 +348,32 @@ fn handle_tools_call(
                     activated_edge_keys: edge_keys,
                     estimated_tokens_saved: 0,
                     hits: Vec::new(),
+                    source: "mcp".to_string(),
                 });
             }
 
+            let link_summary = if result.linked_nodes.is_empty() {
+                format!("Saved '{}' ({}) with no automatic links.", result.node.title, result.node.id)
+            } else {
+                let peers: Vec<String> = result
+                    .linked_nodes
+                    .iter()
+                    .map(|l| format!("{} [{} {:.2}]", l.title, l.relation.as_str(), l.weight))
+                    .collect();
+                format!(
+                    "Saved '{}' ({}) and linked to {} node(s): {}",
+                    result.node.title,
+                    result.node.id,
+                    result.linked_nodes.len(),
+                    peers.join(", ")
+                )
+            };
+
             let text = serde_json::to_string_pretty(&json!({
+                "summary": link_summary,
                 "node": result.node,
                 "createdEdges": result.created_edges,
+                "linkedNodes": result.linked_nodes,
                 "potentialContradictions": result.potential_contradictions,
                 "contradictionFlags": result.contradiction_flags,
                 "hasContradiction": !result.contradiction_flags.is_empty()
@@ -319,6 +402,7 @@ fn handle_tools_call(
                 activated_edge_keys: Vec::new(),
                 estimated_tokens_saved: 0,
                 hits: Vec::new(),
+                source: "mcp".to_string(),
             });
 
             let text = serde_json::to_string_pretty(&json!({

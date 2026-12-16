@@ -2,7 +2,13 @@ export type NodeType = 'core' | 'semantic' | 'episodic' | 'archive';
 
 export type LayerFilter = 'all' | NodeType;
 
-export type EdgeRelation = 'relates_to' | 'depends_on' | 'contradicts' | 'derived_from';
+export type EdgeRelation =
+  | 'relates_to'
+  | 'part_of'
+  | 'depends_on'
+  | 'fixes'
+  | 'contradicts'
+  | 'derived_from';
 
 export interface MemoryNode {
   id: string;
@@ -38,6 +44,23 @@ export interface NodeRevisionRecord {
   createdAt: number;
 }
 
+export interface LinkedNodeSummary {
+  id: string;
+  title: string;
+  nodeType: NodeType;
+  relation: EdgeRelation;
+  weight: number;
+  similarity: number;
+  reason: string;
+}
+
+export interface AgentActivityEvent {
+  id: string;
+  kind: 'recall' | 'commit' | 'reinforce' | 'contradiction';
+  title: string;
+  detail: string;
+  timestamp: number;
+}
 export interface ContradictionFlag {
   existingNodeId: string;
   existingTitle: string;
@@ -155,13 +178,24 @@ export interface McpClientStatus {
   name: string;
   configPath: string;
   configExists: boolean;
+  clientDirExists: boolean;
   installed: boolean;
   upToDate: boolean;
+  connected: boolean;
+  configuredCommand?: string | null;
+  configuredBinaryExists: boolean;
+  configuredIsDebug: boolean;
+  hasMcpStdioArg: boolean;
+  createdFromScratch: boolean;
   snippetJson: string;
 }
 
 export interface McpInstallSummary {
   binaryPath: string;
+  isDebugBinary: boolean;
+  releaseBinaryAvailable: boolean;
+  activeBrainPath: string;
+  activeProjectPath?: string | null;
   clients: McpClientStatus[];
 }
 
@@ -173,11 +207,13 @@ export interface CartridgeProfileInfo {
   nodeCount: number;
   isActive: boolean;
   isDefault: boolean;
+  projectPath?: string | null;
 }
 
 export interface CartridgeRegistrySummary {
   activePath: string;
   activeName: string;
+  activeProjectPath?: string | null;
   defaultPath: string;
   cartridgesDir: string;
   cartridges: CartridgeProfileInfo[];

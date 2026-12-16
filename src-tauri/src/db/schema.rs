@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 CREATE TABLE IF NOT EXISTS edges (
     source_id TEXT NOT NULL,
     target_id TEXT NOT NULL,
-    relation TEXT NOT NULL CHECK(relation IN ('relates_to', 'depends_on', 'contradicts', 'derived_from')),
+    relation TEXT NOT NULL CHECK(relation IN ('relates_to', 'part_of', 'depends_on', 'fixes', 'contradicts', 'derived_from')),
     weight REAL NOT NULL DEFAULT 0.5,
     fire_count INTEGER NOT NULL DEFAULT 1,
     last_fired_at INTEGER NOT NULL,

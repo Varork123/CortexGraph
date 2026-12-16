@@ -12,6 +12,7 @@
   ];
 
   let query = $state('');
+  let queryInputEl = $state<HTMLInputElement | null>(null);
   let showAddForm = $state(false);
   let newTitle = $state('');
   let newContent = $state('');
@@ -31,7 +32,17 @@
 
   async function handleRecall(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    if (!query.trim()) {
+      queryInputEl?.focus();
+    }
     await brainStore.recallThoughts(query);
+  }
+
+  function openAddFromRecall(): void {
+    newTitle = brainStore.lastRecallQuery || query.trim();
+    newContent = '';
+    linkToSelected = false;
+    showAddForm = true;
   }
 
   async function handleCreateNode(event: SubmitEvent): Promise<void> {
@@ -131,34 +142,96 @@
       </form>
     {/if}
 
-    {#if brainStore.lastCommitSummary && !showAddForm}
-      <div class="flex justify-center">
-        <p class="rounded-full border border-emerald-500/30 bg-[#0c101a]/90 px-3 py-1 text-[11px] text-emerald-300 backdrop-blur-md">
-          {brainStore.lastCommitSummary}
-        </p>
+    {#if !showAddForm && (brainStore.recallStatusKind !== 'idle' || brainStore.lastCommitSummary)}
+      <div class="flex flex-wrap items-center justify-center gap-2">
+        {#if brainStore.recallStatusKind !== 'idle' && brainStore.lastRecallSummary}
+          <div
+            class="flex items-center gap-2 rounded-full border px-3 py-1 text-[11px] shadow-lg backdrop-blur-md {brainStore.recallStatusKind === 'error'
+              ? 'border-rose-500/45 bg-rose-950/85 text-rose-200'
+              : brainStore.recallStatusKind === 'empty'
+                ? 'border-amber-500/40 bg-[#0c101a]/92 text-amber-200'
+                : 'border-cyan-500/40 bg-[#0c101a]/92 text-cyan-200'}"
+          >
+            {#if brainStore.recallStatusKind === 'loading'}
+              <span class="h-2 w-2 animate-pulse rounded-full bg-cyan-400"></span>
+            {:else if brainStore.recallStatusKind === 'error'}
+              <span class="h-2 w-2 rounded-full bg-rose-400"></span>
+            {:else if brainStore.recallStatusKind === 'empty'}
+              <span class="h-2 w-2 rounded-full bg-amber-400"></span>
+            {:else}
+              <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+            {/if}
+            <span>{brainStore.lastRecallSummary}</span>
+            {#if brainStore.recallStatusKind === 'empty' && brainStore.lastRecallQuery}
+              <button
+                type="button"
+                onclick={openAddFromRecall}
+                class="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-500/30"
+              >
+                + Сохранить как нейрон
+              </button>
+            {/if}
+            {#if brainStore.recallStatusKind !== 'loading'}
+              <button
+                type="button"
+                onclick={() => brainStore.clearRecallHighlight()}
+                class="rounded-full px-1.5 py-0.5 text-[10px] opacity-80 transition hover:bg-slate-800 hover:opacity-100"
+                title="Сбросить результат и подсветку"
+              >
+                {brainStore.recallStatusKind === 'success' ? 'Сбросить' : '×'}
+              </button>
+            {/if}
+          </div>
+        {/if}
+
+        {#if brainStore.lastCommitSummary}
+          <p class="rounded-full border border-emerald-500/30 bg-[#0c101a]/90 px-3 py-1 text-[11px] text-emerald-300 backdrop-blur-md">
+            {brainStore.lastCommitSummary}
+          </p>
+        {/if}
       </div>
     {/if}
 
     <form
       onsubmit={handleRecall}
-      class="flex items-center gap-2 rounded-2xl border border-slate-700/80 bg-[#0c101a]/90 p-2 shadow-2xl backdrop-blur-xl"
+      class="flex items-center gap-2 rounded-2xl border bg-[#0c101a]/90 p-2 shadow-2xl backdrop-blur-xl transition {brainStore.recallStatusKind === 'error'
+        ? 'border-rose-500/60'
+        : brainStore.isRecalling
+          ? 'border-cyan-400/70'
+          : 'border-slate-700/80'}"
     >
       <input
+        bind:this={queryInputEl}
         type="text"
         bind:value={query}
         placeholder="Проверить ассоциацию (напр. sqlite, onnx, mcp, забывания)..."
         class="min-w-0 flex-1 bg-transparent px-3 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 outline-none"
       />
-      {#if brainStore.lastRecallSummary}
-        <span class="hidden text-[11px] text-cyan-300/90 sm:inline">
-          {brainStore.lastRecallSummary}
-        </span>
+      {#if query.length > 0}
+        <button
+          type="button"
+          onclick={() => {
+            query = '';
+            brainStore.clearRecallHighlight();
+            queryInputEl?.focus();
+          }}
+          class="rounded-lg px-1.5 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+          title="Очистить запрос"
+        >
+          ×
+        </button>
       {/if}
       <button
         type="submit"
-        class="rounded-xl bg-cyan-500/20 px-3.5 py-1.5 text-xs font-semibold text-cyan-300 ring-1 ring-cyan-400/30 transition hover:bg-cyan-500/30"
+        disabled={brainStore.isRecalling}
+        class="flex items-center gap-1.5 rounded-xl bg-cyan-500/20 px-3.5 py-1.5 text-xs font-semibold text-cyan-300 ring-1 ring-cyan-400/30 transition hover:bg-cyan-500/30 disabled:cursor-wait disabled:opacity-70"
       >
-        Recall
+        {#if brainStore.isRecalling}
+          <span class="h-2 w-2 animate-ping rounded-full bg-cyan-300"></span>
+          Поиск...
+        {:else}
+          Recall
+        {/if}
       </button>
       <button
         type="button"

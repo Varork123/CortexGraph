@@ -87,6 +87,17 @@
           brainStore.openMcpModal();
         },
       },
+      {
+        id: 'act-onboarding',
+        group: 'action',
+        title: 'Гид для новичков',
+        subtitle: 'Интерактивное знакомство с графом, Recall, MCP и картриджами',
+        badge: 'Guide',
+        run: () => {
+          brainStore.toggleCommandPalette(false);
+          brainStore.openOnboarding();
+        },
+      },
     ];
 
     for (const act of actions) {

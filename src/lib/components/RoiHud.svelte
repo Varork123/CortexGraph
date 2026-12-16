@@ -142,6 +142,15 @@
       {brainStore.isSleeping ? 'Консолидация...' : 'Фаза сна'}
     </button>
 
+    <button
+      type="button"
+      onclick={() => brainStore.openOnboarding()}
+      class="rounded-xl border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:border-cyan-500/40 hover:bg-slate-800 hover:text-cyan-200"
+      title="Открыть интерактивный гид для новичков"
+    >
+      Гид для новичков
+    </button>
+
     {#if brainStore.cartridgeStatus}
       <span class="hidden font-mono text-[11px] text-emerald-300 2xl:inline">
         {brainStore.cartridgeStatus}

@@ -22,11 +22,13 @@ import type {
   RoiMetrics,
   SleepReport,
   SynapsePulse,
+  UiPreferences,
   UpdateNodeInput,
 } from '../types/graph';
 
 const DAY_MS = 86_400_000;
 const ARCHIVE_RETENTION_THRESHOLD = 0.25;
+const ONBOARDING_STORAGE_KEY = 'cortexgraph:onboarding_completed';
 
 interface CommitNodeResult {
   node: MemoryNode;
@@ -119,6 +121,7 @@ class BrainStore {
   edges = $state<MemoryEdge[]>(this.previewSeed.edges);
   selectedNodeId = $state<string | null>(this.previewSeed.nodes[0]?.id ?? null);
   highlightedNodeIds = $state<string[]>([]);
+  highlightedEdgeKeys = $state<string[]>([]);
   contradictionNodeIds = $state<string[]>([]);
   latestContradictionFlags = $state<ContradictionFlag[]>([]);
   pulses = $state<SynapsePulse[]>([]);
@@ -133,6 +136,10 @@ class BrainStore {
   activeBrainPath = $state<string>('');
   lastSleepAt = $state<number | null>(null);
   lastSleepReport = $state<SleepReport | null>(null);
+  isRecalling = $state<boolean>(false);
+  recallError = $state<string>('');
+  recallStatusKind = $state<'idle' | 'loading' | 'success' | 'empty' | 'error'>('idle');
+  lastRecallQuery = $state<string>('');
   lastRecallSummary = $state<string>('');
   lastCommitSummary = $state<string>('');
   cartridgeStatus = $state<string>('');
@@ -145,9 +152,13 @@ class BrainStore {
   addFormRequestNonce = $state<number>(0);
   addFormPreferLinked = $state<boolean>(false);
   cameraResetNonce = $state<number>(0);
+  focusNodesNonce = $state<number>(0);
+  focusTargetIds = $state<string[]>([]);
   showCartridgeModal = $state<boolean>(false);
   showMcpModal = $state<boolean>(false);
   showCommandPalette = $state<boolean>(false);
+  showOnboarding = $state<boolean>(false);
+  onboardingCompleted = $state<boolean>(false);
   lastObsidianImportReport = $state<ObsidianImportReport | null>(null);
   agentActivity = $state<AgentActivityEvent | null>(null);
   agentActivityLog = $state<AgentActivityEvent[]>([]);
@@ -224,6 +235,70 @@ class BrainStore {
     }
     if (isTauriRuntime()) {
       void this.hydrateFromTauri();
+    } else {
+      const done = this.readLocalOnboardingFlag();
+      this.onboardingCompleted = done;
+      this.showOnboarding = !done;
+    }
+  }
+
+  private readLocalOnboardingFlag(): boolean {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem(ONBOARDING_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private writeLocalOnboardingFlag(completed: boolean): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        if (completed) {
+          localStorage.setItem(ONBOARDING_STORAGE_KEY, '1');
+        } else {
+          localStorage.removeItem(ONBOARDING_STORAGE_KEY);
+        }
+      }
+    } catch {
+      // ignore storage errors in restricted contexts
+    }
+  }
+
+  private async loadOnboardingStatus(): Promise<void> {
+    const localDone = this.readLocalOnboardingFlag();
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const prefs = await invoke<UiPreferences>('get_ui_preferences');
+      const completed = prefs.onboardingCompleted || localDone;
+      this.onboardingCompleted = completed;
+      if (completed && !prefs.onboardingCompleted) {
+        void invoke('set_onboarding_completed', { completed: true });
+      }
+      if (completed) {
+        this.writeLocalOnboardingFlag(true);
+      }
+      this.showOnboarding = !completed;
+    } catch {
+      this.onboardingCompleted = localDone;
+      this.showOnboarding = !localDone;
+    }
+  }
+
+  openOnboarding(): void {
+    this.showOnboarding = true;
+  }
+
+  async completeOnboarding(): Promise<void> {
+    this.showOnboarding = false;
+    this.onboardingCompleted = true;
+    this.writeLocalOnboardingFlag(true);
+    if (this.isBackendConnected) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('set_onboarding_completed', { completed: true });
+      } catch (err) {
+        console.error('Failed to persist onboarding completion:', err);
+      }
     }
   }
 
@@ -257,9 +332,14 @@ class BrainStore {
 
   private resetTransientUiState(nextSelectedId: string | null): void {
     this.highlightedNodeIds = [];
+    this.highlightedEdgeKeys = [];
     this.contradictionNodeIds = [];
     this.latestContradictionFlags = [];
     this.lastRecallTrace = null;
+    this.isRecalling = false;
+    this.recallError = '';
+    this.recallStatusKind = 'idle';
+    this.lastRecallQuery = '';
     this.lastRecallSummary = '';
     this.lastCommitSummary = '';
     this.lastSleepReport = null;
@@ -372,7 +452,11 @@ class BrainStore {
       const { listen } = await import('@tauri-apps/api/event');
       await this.refreshFromTauri();
       this.isBackendConnected = true;
-      await Promise.all([this.refreshMcpStatus(), this.refreshCartridges()]);
+      await Promise.all([
+        this.refreshMcpStatus(),
+        this.refreshCartridges(),
+        this.loadOnboardingStatus(),
+      ]);
 
       await listen<SynapsePulsePayload>('synapse_pulse', (event) => {
         const source = event.payload.source || 'mcp';
@@ -380,6 +464,7 @@ class BrainStore {
           return;
         }
         this.highlightedNodeIds = event.payload.matchedNodeIds;
+        this.highlightedEdgeKeys = event.payload.activatedEdgeKeys ?? [];
         if (event.payload.estimatedTokensSaved > 0) {
           this.tokensSaved += event.payload.estimatedTokensSaved;
           this.recallsCount += 1;
@@ -413,7 +498,7 @@ class BrainStore {
               : 'Совпадений не найдено'
           );
         }
-        this.emitPulsesForNodes(event.payload.matchedNodeIds);
+        this.emitPulsesForRecall(event.payload.matchedNodeIds, event.payload.activatedEdgeKeys ?? []);
       });
 
       await listen<NodeCommittedEventPayload>('brain://node-committed', (event) => {
@@ -511,8 +596,27 @@ class BrainStore {
   replayTracePulses(): void {
     if (!this.lastRecallTrace) return;
     const ids = this.lastRecallTrace.hits.map((h) => h.id);
+    const edgeKeys = this.lastRecallTrace.edges.map((e) => `${e.sourceId}->${e.targetId}`);
     this.highlightedNodeIds = ids;
-    this.emitPulsesForNodes(ids);
+    this.highlightedEdgeKeys = edgeKeys;
+    this.emitPulsesForRecall(ids, edgeKeys);
+    this.requestFocusNodes(ids);
+  }
+
+  requestFocusNodes(ids: string[]): void {
+    if (ids.length === 0) return;
+    this.focusTargetIds = ids;
+    this.focusNodesNonce += 1;
+  }
+
+  clearRecallHighlight(): void {
+    this.highlightedNodeIds = [];
+    this.highlightedEdgeKeys = [];
+    this.lastRecallTrace = null;
+    this.recallError = '';
+    this.recallStatusKind = 'idle';
+    this.lastRecallQuery = '';
+    this.lastRecallSummary = '';
   }
 
   async getNodeRevisions(nodeId: string): Promise<NodeRevisionRecord[]> {
@@ -687,7 +791,12 @@ class BrainStore {
     const cleaned = query.trim();
     if (!cleaned) {
       this.highlightedNodeIds = [];
-      this.lastRecallSummary = '';
+      this.highlightedEdgeKeys = [];
+      this.lastRecallTrace = null;
+      this.recallError = '';
+      this.lastRecallQuery = '';
+      this.recallStatusKind = 'empty';
+      this.lastRecallSummary = 'Введите запрос, тему или тег для поиска ассоциаций';
       return {
         query: '',
         matchedNodeIds: [],
@@ -696,64 +805,138 @@ class BrainStore {
       };
     }
 
-    if (this.isBackendConnected) {
-      const { invoke } = await import('@tauri-apps/api/core');
-      const result = await invoke<RecallResult>('recall_memory', {
-        query: cleaned,
-        limit: 4,
-        minRetention: 0.05,
-      });
-      this.highlightedNodeIds = result.matchedNodeIds;
-      if (result.matchedNodeIds[0]) {
-        this.selectedNodeId = result.matchedNodeIds[0];
+    this.isRecalling = true;
+    this.recallError = '';
+    this.recallStatusKind = 'loading';
+    this.lastRecallQuery = cleaned;
+    this.lastRecallSummary = 'Поиск ассоциаций в графе памяти...';
+
+    try {
+      if (this.isBackendConnected) {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const result = await invoke<RecallResult>('recall_memory', {
+          query: cleaned,
+          limit: 4,
+          minRetention: 0.05,
+        });
+
+        await this.refreshFromTauri();
+
+        if (result.matchedNodeIds.length === 0) {
+          this.highlightedNodeIds = [];
+          this.highlightedEdgeKeys = [];
+          this.lastRecallTrace = null;
+          this.recallStatusKind = 'empty';
+          this.lastRecallSummary = `По запросу «${cleaned}» ничего не найдено`;
+          return result;
+        }
+
+        const matchedSet = new Set(result.matchedNodeIds);
+        if (
+          this.layerFilter !== 'all' &&
+          this.nodes.some((n) => matchedSet.has(n.id) && n.nodeType !== this.layerFilter)
+        ) {
+          this.layerFilter = 'all';
+        }
+
+        this.highlightedNodeIds = result.matchedNodeIds;
+        this.highlightedEdgeKeys = result.activatedEdgeKeys;
+        if (result.matchedNodeIds[0]) {
+          this.selectedNodeId = result.matchedNodeIds[0];
+        }
+
+        const traceHits: RecallTraceHit[] | undefined = result.hits?.map((h) => ({
+          id: h.node.id,
+          title: h.node.title,
+          nodeType: h.node.nodeType,
+          hop: h.hop,
+          score: h.score,
+        }));
+        this.recordTrace(
+          cleaned,
+          'ui',
+          result.matchedNodeIds,
+          result.activatedEdgeKeys,
+          result.estimatedTokensSaved,
+          traceHits
+        );
+        this.emitPulsesForRecall(result.matchedNodeIds, result.activatedEdgeKeys);
+        this.requestFocusNodes(result.matchedNodeIds);
+
+        const edgePart =
+          result.activatedEdgeKeys.length > 0
+            ? ` · связей: ${result.activatedEdgeKeys.length}`
+            : '';
+        this.recallStatusKind = 'success';
+        this.lastRecallSummary = `Активировано нейронов: ${result.matchedNodeIds.length}${edgePart} · экономия ~${result.estimatedTokensSaved} ток.`;
+        return result;
       }
-      await this.refreshFromTauri();
-      const traceHits: RecallTraceHit[] | undefined = result.hits?.map((h) => ({
-        id: h.node.id,
-        title: h.node.title,
-        nodeType: h.node.nodeType,
-        hop: h.hop,
-        score: h.score,
-      }));
-      this.recordTrace(
-        cleaned,
-        'ui',
-        result.matchedNodeIds,
-        result.activatedEdgeKeys,
-        result.estimatedTokensSaved,
-        traceHits
+
+      const lower = cleaned.toLowerCase();
+      const matched = this.nodes.filter(
+        (n) => n.title.toLowerCase().includes(lower) || n.content.toLowerCase().includes(lower)
       );
-      this.emitPulsesForNodes(result.matchedNodeIds);
-      this.lastRecallSummary =
-        result.matchedNodeIds.length > 0
-          ? `Активировано нейронов: ${result.matchedNodeIds.length} (экономия ~${result.estimatedTokensSaved} ток.)`
-          : 'Прямых ассоциаций не найдено — можно сохранить как новый нейрон';
-      return result;
+      const matchedIds = matched.slice(0, 4).map((n) => n.id);
+      if (matchedIds.length === 0) {
+        this.highlightedNodeIds = [];
+        this.highlightedEdgeKeys = [];
+        this.lastRecallTrace = null;
+        this.recallStatusKind = 'empty';
+        this.lastRecallSummary = `По запросу «${cleaned}» ничего не найдено`;
+        return {
+          query: cleaned,
+          matchedNodeIds: [],
+          activatedEdgeKeys: [],
+          estimatedTokensSaved: 0,
+        };
+      }
+
+      const matchedSet = new Set(matchedIds);
+      if (
+        this.layerFilter !== 'all' &&
+        this.nodes.some((n) => matchedSet.has(n.id) && n.nodeType !== this.layerFilter)
+      ) {
+        this.layerFilter = 'all';
+      }
+
+      this.highlightedNodeIds = matchedIds;
+      if (matchedIds[0]) this.selectedNodeId = matchedIds[0];
+      const activatedEdgeKeys = this.emitPulsesForNodes(matchedIds);
+      this.highlightedEdgeKeys = activatedEdgeKeys;
+      const saved = matched.slice(0, 4).reduce((acc, n) => acc + n.tokenEstimate, 0);
+      this.tokensSaved += saved;
+      this.recallsCount += 1;
+      this.recordTrace(cleaned, 'ui', matchedIds, activatedEdgeKeys, saved);
+      this.requestFocusNodes(matchedIds);
+
+      const edgePart =
+        activatedEdgeKeys.length > 0 ? ` · связей: ${activatedEdgeKeys.length}` : '';
+      this.recallStatusKind = 'success';
+      this.lastRecallSummary = `Активировано нейронов: ${matchedIds.length}${edgePart} · экономия ~${saved} ток.`;
+
+      return {
+        query: cleaned,
+        matchedNodeIds: matchedIds,
+        activatedEdgeKeys,
+        estimatedTokensSaved: saved,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.recallError = msg || 'Не удалось выполнить поиск памяти';
+      this.recallStatusKind = 'error';
+      this.lastRecallSummary = `Ошибка Recall: ${this.recallError}`;
+      this.highlightedNodeIds = [];
+      this.highlightedEdgeKeys = [];
+      this.lastRecallTrace = null;
+      return {
+        query: cleaned,
+        matchedNodeIds: [],
+        activatedEdgeKeys: [],
+        estimatedTokensSaved: 0,
+      };
+    } finally {
+      this.isRecalling = false;
     }
-
-    const lower = cleaned.toLowerCase();
-    const matched = this.nodes.filter(
-      (n) => n.title.toLowerCase().includes(lower) || n.content.toLowerCase().includes(lower)
-    );
-    const matchedIds = matched.slice(0, 4).map((n) => n.id);
-    this.highlightedNodeIds = matchedIds;
-    if (matchedIds[0]) this.selectedNodeId = matchedIds[0];
-    const activatedEdgeKeys = this.emitPulsesForNodes(matchedIds);
-    const saved = matched.slice(0, 4).reduce((acc, n) => acc + n.tokenEstimate, 0);
-    this.tokensSaved += saved;
-    this.recallsCount += 1;
-    this.recordTrace(cleaned, 'ui', matchedIds, activatedEdgeKeys, saved);
-    this.lastRecallSummary =
-      matchedIds.length > 0
-        ? `Активировано нейронов: ${matchedIds.length} (экономия ~${saved} ток.)`
-        : 'Прямых ассоциаций не найдено';
-
-    return {
-      query: cleaned,
-      matchedNodeIds: matchedIds,
-      activatedEdgeKeys,
-      estimatedTokensSaved: saved,
-    };
   }
 
   async setIdleDays(days: number): Promise<void> {
@@ -1030,6 +1213,28 @@ class BrainStore {
 
     if (next.length !== this.pulses.length || next.length > 0) {
       this.pulses = next;
+    }
+  }
+
+  private emitPulsesForRecall(nodeIds: string[], edgeKeys: string[]): void {
+    if (edgeKeys.length === 0) {
+      this.emitPulsesForNodes(nodeIds);
+      return;
+    }
+    const edgeWeightMap = new Map<string, number>();
+    for (const edge of this.edges) {
+      edgeWeightMap.set(`${edge.sourceId}->${edge.targetId}`, edge.weight);
+      edgeWeightMap.set(`${edge.targetId}->${edge.sourceId}`, edge.weight);
+    }
+    const seenPairs = new Set<string>();
+    for (const key of edgeKeys) {
+      const [src, dst] = key.split('->');
+      if (!src || !dst || seenPairs.has(key)) continue;
+      seenPairs.add(key);
+      this.spawnPulse(src, dst, edgeWeightMap.get(key) ?? 0.78);
+    }
+    if (seenPairs.size === 0) {
+      this.emitPulsesForNodes(nodeIds);
     }
   }
 

@@ -231,3 +231,7 @@ export interface ObsidianImportResult {
   report: ObsidianImportReport;
   snapshot: GraphSnapshot;
 }
+
+export interface UiPreferences {
+  onboardingCompleted: boolean;
+}

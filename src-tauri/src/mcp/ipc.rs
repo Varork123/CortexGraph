@@ -166,10 +166,11 @@ pub fn spawn_wal_monitor(
     std::thread::Builder::new()
         .name("cortexgraph-wal-monitor".to_string())
         .spawn(move || {
-            let mut prev_fp = db_state
-                .read()
-                .ok()
-                .and_then(|db| read_sync_fingerprint(&db).ok());
+            let mut prev_state = db_state.read().ok().and_then(|db| {
+                read_sync_fingerprint(&db)
+                    .ok()
+                    .map(|fp| (db.path().to_path_buf(), fp))
+            });
 
             loop {
                 std::thread::sleep(Duration::from_millis(250));
@@ -179,51 +180,65 @@ pub fn spawn_wal_monitor(
                     Err(_) => continue,
                 };
 
+                let curr_path = db.path().to_path_buf();
                 let Ok(curr_fp) = read_sync_fingerprint(&db) else {
                     continue;
                 };
 
-                let changed = match &prev_fp {
-                    Some(prev) => prev != &curr_fp,
-                    None => true,
+                let Some((ref prev_path, ref prev_val)) = prev_state else {
+                    prev_state = Some((curr_path, curr_fp));
+                    continue;
                 };
 
-                if changed {
-                    let prev_snapshot = prev_fp.replace(curr_fp.clone());
-                    let now_ms = Utc::now().timestamp_millis();
-                    let pipe_recent =
-                        now_ms.saturating_sub(last_pipe_event_ms.load(Ordering::Relaxed)) <= 400;
+                // Cartridge switched in GUI: reset baseline without emitting external wal-sync
+                if *prev_path != curr_path {
+                    prev_state = Some((curr_path, curr_fp));
+                    continue;
+                }
 
-                    if !pipe_recent {
-                        if let Some(prev) = prev_snapshot {
-                            if let Ok((recent_nodes, contradictions)) =
-                                find_recent_nodes_since(&db, prev.max_updated_at, prev.max_accessed_at)
-                            {
-                                let ids: Vec<String> =
-                                    recent_nodes.iter().map(|n| n.id.clone()).collect();
-                                if !ids.is_empty() {
-                                    let _ = app.emit(
-                                        "synapse_pulse",
-                                        &SynapsePulseEvent {
-                                            query: "wal-sync".to_string(),
-                                            matched_node_ids: ids,
-                                            activated_edge_keys: Vec::new(),
-                                            estimated_tokens_saved: 0,
-                                            hits: Vec::new(),
-                                            source: "mcp".to_string(),
-                                        },
-                                    );
-                                }
-                                if !contradictions.is_empty() {
-                                    let _ = app.emit("brain://contradiction-detected", &contradictions);
-                                }
-                            }
+                // `PRAGMA data_version` only advances when a DIFFERENT SQLite connection writes.
+                // GUI commands (Recall, commit, reinforce, sleep) share this connection, so
+                // updating `prev_state` here prevents overwriting active UI Recall highlights.
+                if curr_fp.data_version == prev_val.data_version {
+                    if curr_fp != *prev_val {
+                        prev_state = Some((curr_path, curr_fp));
+                    }
+                    continue;
+                }
+
+                let prev_fp = prev_val.clone();
+                prev_state = Some((curr_path, curr_fp));
+                let now_ms = Utc::now().timestamp_millis();
+                let pipe_recent =
+                    now_ms.saturating_sub(last_pipe_event_ms.load(Ordering::Relaxed)) <= 400;
+
+                if !pipe_recent {
+                    if let Ok((recent_nodes, contradictions)) =
+                        find_recent_nodes_since(&db, prev_fp.max_updated_at, prev_fp.max_accessed_at)
+                    {
+                        let ids: Vec<String> =
+                            recent_nodes.iter().map(|n| n.id.clone()).collect();
+                        if !ids.is_empty() {
+                            let _ = app.emit(
+                                "synapse_pulse",
+                                &SynapsePulseEvent {
+                                    query: "wal-sync".to_string(),
+                                    matched_node_ids: ids,
+                                    activated_edge_keys: Vec::new(),
+                                    estimated_tokens_saved: 0,
+                                    hits: Vec::new(),
+                                    source: "mcp".to_string(),
+                                },
+                            );
+                        }
+                        if !contradictions.is_empty() {
+                            let _ = app.emit("brain://contradiction-detected", &contradictions);
                         }
                     }
+                }
 
-                    if let Ok(snapshot) = load_graph_snapshot(&db) {
-                        let _ = app.emit("brain://graph-synced", &snapshot);
-                    }
+                if let Ok(snapshot) = load_graph_snapshot(&db) {
+                    let _ = app.emit("brain://graph-synced", &snapshot);
                 }
             }
         })

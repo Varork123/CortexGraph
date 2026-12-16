@@ -92,6 +92,7 @@
   let settledFrames = 0;
   let rafId = 0;
   let lastSeenCameraNonce = 0;
+  let lastSeenFocusNonce = 0;
 
   function screenToWorld(sx: number, sy: number): { x: number; y: number } {
     return {
@@ -148,6 +149,47 @@
     targetCamZoom = fitZoom;
     targetCamX = (width / 2 - midX) * fitZoom;
     targetCamY = (height / 2 - midY) * fitZoom;
+    scheduleDraw();
+  }
+
+  function focusNodesInView(nodeIds: string[]): void {
+    if (nodeIds.length === 0) return;
+    ensureSimNodes(brainStore.nodes);
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let anyOutside = false;
+
+    for (const id of nodeIds) {
+      const sim = simMap.get(id);
+      if (!sim) continue;
+      minX = Math.min(minX, sim.x - sim.radius - 110);
+      maxX = Math.max(maxX, sim.x + sim.radius + 110);
+      minY = Math.min(minY, sim.y - sim.radius - 45);
+      maxY = Math.max(maxY, sim.y + sim.radius + 55);
+
+      const sx = (sim.x - width / 2) * targetCamZoom + width / 2 + targetCamX;
+      const sy = (sim.y - height / 2) * targetCamZoom + height / 2 + targetCamY;
+      if (sx < 70 || sx > width - 70 || sy < 70 || sy > height - 120) {
+        anyOutside = true;
+      }
+    }
+
+    if (!anyOutside || !Number.isFinite(minX)) {
+      scheduleDraw();
+      return;
+    }
+
+    const spanW = Math.max(220, maxX - minX);
+    const spanH = Math.max(180, maxY - minY);
+    const nextZoom = Math.max(0.45, Math.min(1.45, Math.min((width - 140) / spanW, (height - 200) / spanH)));
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    targetCamZoom = nextZoom;
+    targetCamX = (width / 2 - midX) * nextZoom;
+    targetCamY = (height / 2 - midY) * nextZoom;
     scheduleDraw();
   }
 
@@ -415,9 +457,11 @@
 
     const selectedId = brainStore.selectedNodeId;
     const highlighted = new Set(brainStore.highlightedNodeIds);
+    const activatedEdgeKeys = new Set(brainStore.highlightedEdgeKeys);
     const contradictions = new Set(brainStore.contradictionNodeIds);
     const searchMatched = new Set(brainStore.searchMatchedIds);
     const hasSearchQuery = brainStore.canvasSearch.trim().length > 0;
+    const hasRecallHighlight = highlighted.size > 0;
 
     // Draw synapses between visible nodes
     for (const edge of brainStore.edges) {
@@ -429,12 +473,34 @@
       const isContradiction = edge.relation === 'contradicts';
       const isFixes = edge.relation === 'fixes';
       const isPartOf = edge.relation === 'part_of';
+      const fwdKey = `${edge.sourceId}->${edge.targetId}`;
+      const revKey = `${edge.targetId}->${edge.sourceId}`;
+      const isDirectRecallEdge =
+        (highlighted.has(edge.sourceId) && highlighted.has(edge.targetId)) ||
+        (activatedEdgeKeys.has(fwdKey) &&
+          (highlighted.has(edge.sourceId) || highlighted.has(edge.targetId))) ||
+        (activatedEdgeKeys.has(revKey) &&
+          (highlighted.has(edge.sourceId) || highlighted.has(edge.targetId)));
+      const isBothMatched = highlighted.has(edge.sourceId) && highlighted.has(edge.targetId);
       const isActive =
         edge.sourceId === selectedId ||
         edge.targetId === selectedId ||
-        (highlighted.has(edge.sourceId) && highlighted.has(edge.targetId));
+        isDirectRecallEdge;
 
       ctx.save();
+      if (hasRecallHighlight && !isDirectRecallEdge && !isActive) {
+        ctx.globalAlpha = 0.28;
+      }
+      if (isDirectRecallEdge && !isContradiction) {
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.lineWidth = isBothMatched ? 5.5 : 4;
+        ctx.strokeStyle = isBothMatched
+          ? 'rgba(34, 211, 238, 0.28)'
+          : 'rgba(34, 211, 238, 0.16)';
+        ctx.stroke();
+      }
       ctx.beginPath();
       if (isContradiction) {
         ctx.setLineDash([5, 4]);
@@ -443,22 +509,30 @@
       ctx.lineTo(b.x, b.y);
       ctx.lineWidth = isContradiction
         ? 1.6
-        : isActive
-          ? 1.4 + edge.weight * 1.8
-          : 0.7 + edge.weight * 1.1;
+        : isDirectRecallEdge
+          ? isBothMatched
+            ? 2.6 + edge.weight * 1.4
+            : 1.9 + edge.weight * 1.1
+          : isActive
+            ? 1.4 + edge.weight * 1.8
+            : 0.7 + edge.weight * 1.1;
       ctx.strokeStyle = isContradiction
         ? 'rgba(244, 63, 94, 0.72)'
-        : isFixes
-          ? isActive
-            ? `rgba(16, 185, 129, ${0.45 + edge.weight * 0.45})`
-            : `rgba(16, 185, 129, ${0.2 + edge.weight * 0.25})`
-          : isPartOf
+        : isDirectRecallEdge
+          ? isBothMatched
+            ? 'rgba(34, 211, 238, 0.95)'
+            : 'rgba(56, 189, 248, 0.75)'
+          : isFixes
             ? isActive
-              ? `rgba(167, 139, 250, ${0.45 + edge.weight * 0.45})`
-              : `rgba(167, 139, 250, ${0.18 + edge.weight * 0.25})`
-            : isActive
-              ? `rgba(56, 189, 248, ${0.35 + edge.weight * 0.45})`
-              : `rgba(148, 163, 184, ${0.12 + edge.weight * 0.22})`;
+              ? `rgba(16, 185, 129, ${0.45 + edge.weight * 0.45})`
+              : `rgba(16, 185, 129, ${0.2 + edge.weight * 0.25})`
+            : isPartOf
+              ? isActive
+                ? `rgba(167, 139, 250, ${0.45 + edge.weight * 0.45})`
+                : `rgba(167, 139, 250, ${0.18 + edge.weight * 0.25})`
+              : isActive
+                ? `rgba(56, 189, 248, ${0.35 + edge.weight * 0.45})`
+                : `rgba(148, 163, 184, ${0.12 + edge.weight * 0.22})`;
       ctx.stroke();
       ctx.restore();
     }
@@ -520,6 +594,8 @@
       let opacity = Math.max(0.24, Math.min(1, 0.25 + node.retention * 0.75));
       if (hasSearchQuery && !isSearchHit && !isSelected) {
         opacity *= 0.28;
+      } else if (hasRecallHighlight && !isMatched && !isSelected) {
+        opacity *= 0.42;
       }
 
       const r = sim.radius + (isSelected ? 3 : isHovered ? 2 : 0) + sim.activation * 3;
@@ -538,7 +614,12 @@
         ctx.arc(sim.x, sim.y, r + 10, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(251, 191, 36, 0.36)';
         ctx.fill();
-      } else if (isSelected || isMatched || node.nodeType === 'core') {
+      } else if (isMatched) {
+        ctx.beginPath();
+        ctx.arc(sim.x, sim.y, r + 11, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.32)';
+        ctx.fill();
+      } else if (isSelected || node.nodeType === 'core') {
         ctx.beginPath();
         ctx.arc(sim.x, sim.y, r + 9, 0, Math.PI * 2);
         ctx.fillStyle = palette.glow;
@@ -557,6 +638,10 @@
       } else if (isSearchHit) {
         ctx.lineWidth = 2.2;
         ctx.strokeStyle = '#fbbf24';
+        ctx.stroke();
+      } else if (isMatched) {
+        ctx.lineWidth = isSelected ? 2.8 : 2.2;
+        ctx.strokeStyle = isSelected ? '#f8fafc' : '#22d3ee';
         ctx.stroke();
       } else if (isSelected || node.pinned) {
         ctx.lineWidth = isSelected ? 2.4 : 1.5;
@@ -580,12 +665,15 @@
         const sim = simMap.get(node.id);
         if (!sim) continue;
 
+        const isMatched = highlighted.has(node.id);
         const isSearchHit = searchMatched.has(node.id);
         const isContradiction = contradictions.has(node.id);
 
         let opacity = Math.max(0.24, Math.min(1, 0.25 + node.retention * 0.75));
         if (hasSearchQuery && !isSearchHit && !isSelected && !isHovered) {
           opacity *= 0.28;
+        } else if (hasRecallHighlight && !isMatched && !isSelected && !isHovered) {
+          opacity *= 0.42;
         }
 
         const r = sim.radius + (isSelected ? 3 : isHovered ? 2 : 0) + sim.activation * 3;
@@ -617,20 +705,22 @@
             : 'rgba(6, 8, 13, 0.80)';
         ctx.fill();
 
-        if (isHovered || isSelected || isContradiction || isSearchHit) {
+        if (isHovered || isSelected || isContradiction || isSearchHit || isMatched) {
           ctx.lineWidth = 1;
           ctx.strokeStyle = isContradiction
             ? 'rgba(251, 113, 133, 0.55)'
             : isSearchHit
               ? 'rgba(251, 191, 36, 0.55)'
-              : isSelected
-                ? 'rgba(248, 250, 252, 0.35)'
-                : 'rgba(34, 211, 238, 0.5)';
+              : isMatched
+                ? 'rgba(34, 211, 238, 0.72)'
+                : isSelected
+                  ? 'rgba(248, 250, 252, 0.35)'
+                  : 'rgba(34, 211, 238, 0.5)';
           ctx.stroke();
         }
 
         ctx.fillStyle =
-          isSelected || isHovered || isSearchHit ? '#f8fafc' : 'rgba(226, 232, 240, 0.90)';
+          isSelected || isHovered || isSearchHit || isMatched ? '#f8fafc' : 'rgba(226, 232, 240, 0.90)';
         ctx.fillText(labelText, sim.x, labelCenterY);
         ctx.restore();
       }
@@ -801,9 +891,18 @@
     void brainStore.selectedNodeId;
     void brainStore.canvasSearch;
     void brainStore.highlightedNodeIds.length;
+    void brainStore.highlightedEdgeKeys.length;
     void brainStore.pulses.length;
     void brainStore.linkingFromNodeId;
     scheduleDraw();
+  });
+
+  $effect(() => {
+    const nonce = brainStore.focusNodesNonce;
+    if (nonce > lastSeenFocusNonce) {
+      lastSeenFocusNonce = nonce;
+      focusNodesInView(brainStore.focusTargetIds);
+    }
   });
 
   $effect(() => {
@@ -1037,6 +1136,14 @@
             class="rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800"
           >
             {traceExpanded ? '−' : '+'}
+          </button>
+          <button
+            type="button"
+            onclick={() => brainStore.clearRecallHighlight()}
+            class="rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            title="Скрыть trace и сбросить подсветку"
+          >
+            ×
           </button>
         </div>
       </div>

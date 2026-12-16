@@ -81,6 +81,56 @@ impl PulseEmitter for TauriPulseEmitter {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UiPreferences {
+    #[serde(default)]
+    pub onboarding_completed: bool,
+}
+
+fn ui_preferences_path(app_data_dir: &std::path::Path) -> PathBuf {
+    app_data_dir.join("ui_preferences.json")
+}
+
+pub fn load_ui_preferences(app_data_dir: &std::path::Path) -> UiPreferences {
+    let path = ui_preferences_path(app_data_dir);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let cleaned = raw.trim_start_matches('\u{FEFF}').trim();
+        if let Ok(parsed) = serde_json::from_str::<UiPreferences>(cleaned) {
+            return parsed;
+        }
+    }
+    UiPreferences::default()
+}
+
+pub fn save_ui_preferences(
+    app_data_dir: &std::path::Path,
+    prefs: &UiPreferences,
+) -> Result<(), String> {
+    let path = ui_preferences_path(app_data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
+    std::fs::write(&path, format!("{json}\n")).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_ui_preferences(state: State<'_, AppState>) -> Result<UiPreferences, String> {
+    Ok(load_ui_preferences(&state.app_data_dir))
+}
+
+#[tauri::command]
+fn set_onboarding_completed(
+    state: State<'_, AppState>,
+    completed: bool,
+) -> Result<UiPreferences, String> {
+    let mut prefs = load_ui_preferences(&state.app_data_dir);
+    prefs.onboarding_completed = completed;
+    save_ui_preferences(&state.app_data_dir, &prefs)?;
+    Ok(prefs)
+}
+
 #[tauri::command]
 fn get_graph_snapshot(state: State<'_, AppState>) -> Result<GraphSnapshot, String> {
     let db = state.current_db()?;
@@ -604,7 +654,9 @@ pub fn run() {
             switch_brain_cartridge,
             bind_cartridge_project,
             reset_active_brain,
-            import_obsidian_vault
+            import_obsidian_vault,
+            get_ui_preferences,
+            set_onboarding_completed
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| {
@@ -2143,5 +2195,24 @@ mod tests {
             })
             .collect();
         assert_eq!(edges_after.len(), 1);
+    }
+
+    #[test]
+    fn test_ui_preferences_onboarding_persistence() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-uipref-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let initial = load_ui_preferences(&temp_dir);
+        assert!(!initial.onboarding_completed);
+
+        let updated = UiPreferences {
+            onboarding_completed: true,
+        };
+        save_ui_preferences(&temp_dir, &updated).expect("save ui prefs");
+
+        let reloaded = load_ui_preferences(&temp_dir);
+        assert!(reloaded.onboarding_completed);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

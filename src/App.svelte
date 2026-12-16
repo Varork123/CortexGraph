@@ -2,6 +2,7 @@
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import NeuralCanvas from './lib/components/NeuralCanvas.svelte';
   import NodeInspector from './lib/components/NodeInspector.svelte';
+  import OnboardingModal from './lib/components/OnboardingModal.svelte';
   import RoiHud from './lib/components/RoiHud.svelte';
   import ThoughtBar from './lib/components/ThoughtBar.svelte';
   import { brainStore } from './lib/stores/brainStore.svelte';
@@ -62,4 +63,8 @@
   </main>
 
   <CommandPalette />
+  <OnboardingModal
+    open={brainStore.showOnboarding}
+    onclose={() => brainStore.completeOnboarding()}
+  />
 </div>

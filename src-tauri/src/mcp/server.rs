@@ -3,8 +3,10 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::brain::sleep;
 use crate::db::queries::{
-    commit_node, hybrid_recall, reinforce_nodes, CommitNodeInput, ContradictionFlag, EdgeRelation,
+    commit_node, hybrid_recall, load_graph_snapshot, load_node_by_id, load_node_revisions,
+    load_recent_revisions, reinforce_nodes, CommitNodeInput, ContradictionFlag, EdgeRelation,
     LinkedNodeSummary, NodeType, RecallResult,
 };
 use crate::db::BrainDatabase;
@@ -197,6 +199,54 @@ pub fn handle_jsonrpc_value(
                             }
                         },
                         "required": ["nodeIds"]
+                    }
+                },
+                {
+                    "name": "memory_sleep",
+                    "description": "Run CortexGraph Sleep Phase consolidation: deduplicates near-identical memories while transferring/merging their synapses, archives unpinned memories below retention threshold, and decays/prunes stale edges.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {}
+                    }
+                },
+                {
+                    "name": "memory_revisions",
+                    "description": "Read immutable contradiction and supersession revision history from `node_revisions`. Provide `nodeId` to inspect revisions for a specific neuron (plus its current state), or omit `nodeId` to list recent revisions across the active cartridge.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "nodeId": {
+                                "type": "string",
+                                "description": "Optional memory neuron ID to inspect revisions for."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 50,
+                                "default": 10,
+                                "description": "Maximum number of recent revisions to return when `nodeId` is omitted."
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "memory_status",
+                    "description": "Inspect active brain cartridge status, counts by node type, total edges, tokens saved, and optionally fetch full details and edges for a specific `nodeId`.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "nodeId": {
+                                "type": "string",
+                                "description": "Optional neuron ID to inspect in full detail along with its connected edges."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 50,
+                                "default": 10,
+                                "description": "Maximum number of compact node summaries to include (default 10)."
+                            }
+                        }
                     }
                 }
             ]
@@ -412,6 +462,170 @@ fn handle_tools_call(
                     "strength": n.strength,
                     "retention": n.retention
                 })).collect::<Vec<_>>()
+            }))
+            .unwrap_or_default();
+
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+        }
+        "memory_sleep" => {
+            let report = sleep::run_consolidation(db).map_err(|e| (-32000, e.to_string()))?;
+
+            emitter.emit_synapse_pulse(&SynapsePulseEvent {
+                query: "sleep_consolidation".to_string(),
+                matched_node_ids: Vec::new(),
+                activated_edge_keys: Vec::new(),
+                estimated_tokens_saved: report.tokens_saved_estimate,
+                hits: Vec::new(),
+                source: "mcp".to_string(),
+            });
+
+            let text = serde_json::to_string_pretty(&json!({
+                "summary": format!(
+                    "Sleep consolidation completed in {} ms: merged {} duplicate(s), archived {} node(s), relinked {} edge(s), pruned {} edge(s), ~{} tokens saved.",
+                    report.duration_ms,
+                    report.merged_duplicates,
+                    report.archived_nodes,
+                    report.relinked_edges,
+                    report.pruned_edges,
+                    report.tokens_saved_estimate
+                ),
+                "report": report
+            }))
+            .unwrap_or_default();
+
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+        }
+        "memory_revisions" => {
+            let node_id = args
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+
+            let payload = if let Some(id) = node_id {
+                let revisions = load_node_revisions(db, id).map_err(|e| (-32000, e.to_string()))?;
+                let node = load_node_by_id(db, id).map_err(|e| (-32000, e.to_string()))?;
+                json!({
+                    "nodeId": id,
+                    "node": node,
+                    "revisionCount": revisions.len(),
+                    "revisions": revisions
+                })
+            } else {
+                let revisions =
+                    load_recent_revisions(db, limit).map_err(|e| (-32000, e.to_string()))?;
+                json!({
+                    "revisionCount": revisions.len(),
+                    "revisions": revisions
+                })
+            };
+
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+        }
+        "memory_status" => {
+            let node_id = args
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 50) as usize;
+
+            let snapshot = load_graph_snapshot(db).map_err(|e| (-32000, e.to_string()))?;
+            let revisions = load_recent_revisions(db, 50).map_err(|e| (-32000, e.to_string()))?;
+
+            if let Some(id) = node_id {
+                let node = snapshot.nodes.iter().find(|n| n.id == id).cloned();
+                let connected_edges: Vec<_> = snapshot
+                    .edges
+                    .iter()
+                    .filter(|e| e.source_id == id || e.target_id == id)
+                    .cloned()
+                    .collect();
+                let node_revisions =
+                    load_node_revisions(db, id).map_err(|e| (-32000, e.to_string()))?;
+
+                let text = serde_json::to_string_pretty(&json!({
+                    "activeBrainName": snapshot.active_brain_name,
+                    "activeBrainPath": snapshot.active_brain_path,
+                    "found": node.is_some(),
+                    "node": node,
+                    "connectedEdges": connected_edges,
+                    "revisions": node_revisions
+                }))
+                .unwrap_or_default();
+
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": text }]
+                }));
+            }
+
+            let mut core_count = 0_usize;
+            let mut semantic_count = 0_usize;
+            let mut episodic_count = 0_usize;
+            let mut archive_count = 0_usize;
+            let mut pinned_count = 0_usize;
+            let mut total_token_estimate = 0_u64;
+
+            for node in &snapshot.nodes {
+                match node.node_type {
+                    NodeType::Core => core_count += 1,
+                    NodeType::Semantic => semantic_count += 1,
+                    NodeType::Episodic => episodic_count += 1,
+                    NodeType::Archive => archive_count += 1,
+                }
+                if node.pinned {
+                    pinned_count += 1;
+                }
+                total_token_estimate += node.token_estimate;
+            }
+
+            let mut sorted_nodes = snapshot.nodes.clone();
+            sorted_nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            let recent_nodes: Vec<Value> = sorted_nodes
+                .into_iter()
+                .take(limit)
+                .map(|n| {
+                    json!({
+                        "id": n.id,
+                        "title": n.title,
+                        "type": n.node_type.as_str(),
+                        "pinned": n.pinned,
+                        "strength": n.strength,
+                        "retention": n.retention,
+                        "tokenEstimate": n.token_estimate
+                    })
+                })
+                .collect();
+
+            let text = serde_json::to_string_pretty(&json!({
+                "activeBrainName": snapshot.active_brain_name,
+                "activeBrainPath": snapshot.active_brain_path,
+                "nodeCount": snapshot.nodes.len(),
+                "edgeCount": snapshot.edges.len(),
+                "revisionCount": revisions.len(),
+                "pinnedCount": pinned_count,
+                "countsByType": {
+                    "core": core_count,
+                    "semantic": semantic_count,
+                    "episodic": episodic_count,
+                    "archive": archive_count
+                },
+                "totalTokenEstimate": total_token_estimate,
+                "tokensSaved": snapshot.tokens_saved,
+                "recallsCount": snapshot.recalls_count,
+                "recentNodes": recent_nodes
             }))
             .unwrap_or_default();
 

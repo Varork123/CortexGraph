@@ -77,7 +77,8 @@ pub fn load_registry(app_data_dir: &Path, default_brain_path: &Path) -> Cartridg
     let default_str = default_brain_path.display().to_string();
 
     if let Ok(raw) = std::fs::read_to_string(&reg_path) {
-        if let Ok(mut parsed) = serde_json::from_str::<CartridgeRegistry>(&raw) {
+        let cleaned = raw.trim_start_matches('\u{FEFF}').trim();
+        if let Ok(mut parsed) = serde_json::from_str::<CartridgeRegistry>(cleaned) {
             if parsed.active_path.trim().is_empty() {
                 parsed.active_path = default_str.clone();
             }

@@ -10,9 +10,10 @@ pub enum EmbedderError {
     Inference(String),
 }
 
-/// Local CPU embedding generator (384-dim).
-/// Uses deterministic character-trigram + token feature hashing as an offline,
-/// zero-network fallback when ONNX model weights are not yet loaded.
+/// Lightweight local CPU embedding generator (384-dim).
+/// Combines stopword-filtered tokens, CamelCase/snake_case sub-tokens, hashtag
+/// anchors, morphological stems, bilingual RU/EN concept projections, and
+/// character trigrams into a deterministic L2-normalized vector.
 #[derive(Debug, Clone)]
 pub struct LocalEmbedder {
     dimensions: usize,
@@ -30,29 +31,65 @@ impl LocalEmbedder {
     }
 
     pub fn embed_text(&self, text: &str) -> Result<Vec<f32>, EmbedderError> {
-        let normalized = text.trim().to_lowercase();
-        if normalized.is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return Err(EmbedderError::Inference(
                 "cannot embed empty memory content".to_string(),
             ));
         }
 
         let mut vec = vec![0.0_f32; self.dimensions];
+        let normalized = trimmed.to_lowercase();
 
-        // 1. Word token features (higher weight for semantic anchors)
-        for token in normalized
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-            .filter(|t| t.chars().count() >= 2)
-        {
-            project_feature(&mut vec, token.as_bytes(), 2.0);
+        // 1. Extract hashtag anchors (`#perf`, `#bugfix`, etc.)
+        for raw_word in trimmed.split_whitespace() {
+            if let Some(tag) = raw_word.strip_prefix('#') {
+                let clean_tag: String = tag
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if clean_tag.chars().count() >= 2 {
+                    let tag_key = format!("tag:{}", clean_tag.to_lowercase());
+                    project_feature(&mut vec, tag_key.as_bytes(), 2.4);
+                }
+            }
         }
 
-        // 2. Character 3-gram features (captures morphology & partial matches in RU/EN)
+        // 2. Word tokens + CamelCase/snake_case sub-tokens + morphological stems + concept anchors
+        for raw_ident in trimmed.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            let lower = raw_ident.to_lowercase();
+            let char_len = lower.chars().count();
+            if char_len < 2 || is_stopword(&lower) {
+                continue;
+            }
+
+            project_feature(&mut vec, lower.as_bytes(), 2.0);
+            project_stem_and_concepts(&mut vec, &lower);
+
+            // Split CamelCase / snake_case / kebab-case into sub-tokens
+            let subtokens = split_identifier_parts(raw_ident);
+            if subtokens.len() > 1 {
+                for sub in subtokens {
+                    let sub_lower = sub.to_lowercase();
+                    if sub_lower != lower
+                        && sub_lower.chars().count() >= 2
+                        && !is_stopword(&sub_lower)
+                    {
+                        project_feature(&mut vec, sub_lower.as_bytes(), 1.5);
+                        project_stem_and_concepts(&mut vec, &sub_lower);
+                    }
+                }
+            }
+        }
+
+        // 3. Character 3-gram features (weighted moderately so semantic tokens dominate)
         let chars: Vec<char> = normalized.chars().collect();
         if chars.len() >= 3 {
             for window in chars.windows(3) {
                 let gram: String = window.iter().collect();
-                project_feature(&mut vec, gram.as_bytes(), 0.75);
+                if gram.trim().chars().count() >= 2 {
+                    project_feature(&mut vec, gram.as_bytes(), 0.30);
+                }
             }
         } else {
             project_feature(&mut vec, normalized.as_bytes(), 1.0);
@@ -62,6 +99,167 @@ impl LocalEmbedder {
         Ok(vec)
     }
 }
+
+fn project_stem_and_concepts(vec: &mut [f32], token_lower: &str) {
+    let chars: Vec<char> = token_lower.chars().collect();
+    if chars.len() >= 5 {
+        let stem_len = if chars.len() >= 8 { 6 } else { 5 };
+        let stem: String = chars[..stem_len].iter().collect();
+        let stem_key = format!("st:{stem}");
+        project_feature(vec, stem_key.as_bytes(), 1.1);
+    }
+
+    for (prefixes, concept) in CONCEPT_ANCHORS {
+        if prefixes.iter().any(|p| token_lower.starts_with(p)) {
+            project_feature(vec, concept.as_bytes(), 2.2);
+        }
+    }
+}
+
+/// Splits `SecurityGuard`, `lastSafeGroundCF`, `UIController`, `auto_hatch` into parts.
+pub fn split_identifier_parts(ident: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for seg in ident.split(|c: char| c == '_' || c == '-') {
+        if seg.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = seg.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let curr = chars[i];
+            let next = chars.get(i + 1).copied();
+            let boundary = (prev.is_lowercase() && curr.is_uppercase())
+                || (prev.is_uppercase()
+                    && curr.is_uppercase()
+                    && next.is_some_and(|n| n.is_lowercase()))
+                || (prev.is_alphabetic() && curr.is_ascii_digit())
+                || (prev.is_ascii_digit() && curr.is_alphabetic());
+            if boundary {
+                let piece: String = chars[start..i].iter().collect();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = i;
+            }
+        }
+        let tail: String = chars[start..].iter().collect();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+    parts
+}
+
+pub fn is_stopword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "и" | "в"
+            | "во"
+            | "на"
+            | "по"
+            | "из"
+            | "за"
+            | "от"
+            | "до"
+            | "со"
+            | "не"
+            | "ни"
+            | "но"
+            | "да"
+            | "то"
+            | "же"
+            | "ли"
+            | "бы"
+            | "при"
+            | "для"
+            | "без"
+            | "под"
+            | "над"
+            | "про"
+            | "или"
+            | "как"
+            | "что"
+            | "где"
+            | "это"
+            | "все"
+            | "всё"
+            | "так"
+            | "уже"
+            | "его"
+            | "её"
+            | "их"
+            | "почему"
+            | "когда"
+            | "a"
+            | "an"
+            | "the"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "of"
+            | "by"
+            | "is"
+            | "it"
+            | "as"
+            | "or"
+            | "be"
+            | "we"
+            | "us"
+            | "if"
+            | "do"
+            | "no"
+            | "so"
+            | "up"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "into"
+            | "that"
+            | "this"
+            | "how"
+            | "why"
+            | "what"
+            | "does"
+            | "work"
+            | "between"
+            | "are"
+            | "was"
+            | "were"
+    )
+}
+
+const CONCEPT_ANCHORS: &[(&[&str], &str)] = &[
+    (&["ui", "hud", "gui", "интерфейс", "меню", "экран"], "c:ui"),
+    (&["modal", "dialog", "popup", "модальн", "окн", "окон"], "c:modal"),
+    (&["local", "локальн", "переменн", "register", "регистр"], "c:localvar"),
+    (&["script", "luau", "lua", "скрипт", "код"], "c:script"),
+    (&["limit", "cap", "max", "огранич", "лимит", "порог", "потолок"], "c:limit"),
+    (&["monetiz", "robux", "donat", "gamepass", "монетиз", "донат"], "c:monetize"),
+    (&["shop", "store", "buy", "purchas", "магазин", "лавк", "покуп"], "c:shop"),
+    (&["receipt", "dedup", "processreceipt", "чек", "транзакц"], "c:receipt"),
+    (&["protect", "guard", "security", "auth", "anti", "защит", "безопас", "накрут", "проверк"], "c:security"),
+    (&["teleport", "warp", "portal", "snap", "телепорт", "перенос", "откат", "портал"], "c:teleport"),
+    (&["world", "island", "zone", "biome", "мир", "остров", "зон", "локац"], "c:world"),
+    (&["player", "character", "hum", "игрок", "персонаж"], "c:player"),
+    (&["crystal", "ore", "node", "gem", "shard", "кристалл", "руд", "оскол"], "c:crystal"),
+    (&["storm", "meteor", "event", "шторм", "метеор", "ивент", "событ"], "c:event"),
+    (&["combo", "streak", "mult", "multiplier", "комбо", "сери", "множител"], "c:combo"),
+    (&["gold", "golden", "золот"], "c:gold"),
+    (&["pet", "pets", "egg", "hatch", "питом", "яйц", "вылуп"], "c:pet"),
+    (&["server", "сервер"], "c:server"),
+    (&["client", "клиент"], "c:client"),
+    (&["remote", "network", "rpc", "event", "сеть", "сетев"], "c:network"),
+    (&["datastore", "database", "sqlite", "postgres", "sql", "баз", "сохран", "профил"], "c:database"),
+    (&["fix", "bug", "error", "crash", "исправ", "ошибк", "баг", "почин", "краш", "сбо"], "c:bugfix"),
+    (&["timeout", "cooldown", "delay", "interval", "таймаут", "кулдаун", "задерж", "интервал"], "c:timing"),
+    (&["boss", "raid", "coop", "co-op", "trial", "босс", "рейд", "кооп", "испытан"], "c:boss"),
+    (&["dash", "dodge", "iframe", "рывок", "уклон"], "c:dodge"),
+    (&["cache", "lru", "memory", "кэш", "памят"], "c:memory"),
+    (&["rebirth", "prestige", "возрожд", "вознесен", "престиж"], "c:rebirth"),
+];
 
 fn project_feature(vec: &mut [f32], bytes: &[u8], weight: f32) {
     let hash = fnv1a_64(bytes);

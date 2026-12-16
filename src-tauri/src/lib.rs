@@ -456,9 +456,24 @@ pub fn default_brain_path_for_cli() -> PathBuf {
     }
 }
 
+pub fn open_brain_for_mcp(
+    brain_path: &std::path::Path,
+    default_brain_path: &std::path::Path,
+) -> Result<BrainDatabase, db::DbError> {
+    if paths_equal_path(brain_path, default_brain_path) {
+        BrainDatabase::open(brain_path)
+    } else if brain_path.exists() {
+        BrainDatabase::open_cartridge(brain_path)
+    } else {
+        BrainDatabase::create_cartridge(brain_path, false)
+    }
+}
+
 pub fn run_mcp_stdio() {
+    let data_dir = default_app_data_dir_for_cli();
+    let default_path = data_dir.join("default.brain");
     let brain_path = default_brain_path_for_cli();
-    let db = match BrainDatabase::open(&brain_path) {
+    let db = match open_brain_for_mcp(&brain_path, &default_path) {
         Ok(db) => db,
         Err(err) => {
             eprintln!("failed to open {}: {err}", brain_path.display());
@@ -625,7 +640,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .expect("tools/list response");
-        assert_eq!(list_resp["result"]["tools"].as_array().map(Vec::len), Some(3));
+        assert_eq!(list_resp["result"]["tools"].as_array().map(Vec::len), Some(6));
 
         let recall_resp = handle_jsonrpc_value(
             &db,
@@ -1193,5 +1208,446 @@ mod tests {
             .matched_node_ids
             .iter()
             .any(|id| id == &committed.node.id));
+    }
+
+    #[test]
+    fn test_open_brain_for_mcp_preserves_empty_custom_cartridge() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-mcp-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let default_path = temp_dir.join("default.brain");
+        let empty_existing_path = temp_dir.join("custom-empty.brain");
+        let fresh_custom_path = temp_dir.join("custom-new.brain");
+
+        // 1. Existing empty custom cartridge stays 0 nodes when opened by MCP stdio
+        let created = BrainDatabase::create_cartridge(&empty_existing_path, false)
+            .expect("create blank custom cartridge");
+        drop(created);
+
+        let reopened = open_brain_for_mcp(&empty_existing_path, &default_path)
+            .expect("open blank custom cartridge via MCP helper");
+        let emitter = NoopPulseEmitter;
+        let _ = handle_jsonrpc_value(
+            &reopened,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "memory_recall", "arguments": { "query": "CortexGraph" } }
+            }),
+        );
+        let snap_existing = queries::load_graph_snapshot(&reopened).expect("snapshot existing");
+        assert_eq!(snap_existing.nodes.len(), 0);
+        drop(reopened);
+
+        // 2. Non-existent custom path is also initialized clean without starter nodes
+        let created_via_mcp = open_brain_for_mcp(&fresh_custom_path, &default_path)
+            .expect("create clean custom cartridge via MCP helper");
+        let snap_fresh = queries::load_graph_snapshot(&created_via_mcp).expect("snapshot fresh");
+        assert_eq!(snap_fresh.nodes.len(), 0);
+        drop(created_via_mcp);
+
+        // 3. Default brain still seeds starter nodes when blank
+        let default_db = open_brain_for_mcp(&default_path, &default_path).expect("open default");
+        let snap_default = queries::load_graph_snapshot(&default_db).expect("snapshot default");
+        assert!(snap_default.nodes.len() >= 8);
+        drop(default_db);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_load_registry_handles_utf8_bom() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-bom-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let default_path = temp_dir.join("default.brain");
+        let custom_path = temp_dir.join("roblox.brain");
+
+        let payload = json!({
+            "activePath": custom_path.display().to_string(),
+            "recentPaths": [
+                custom_path.display().to_string(),
+                default_path.display().to_string()
+            ],
+            "projectBindings": {
+                custom_path.display().to_string(): "D:\\AetherForge"
+            }
+        });
+        let bom_json = format!("\u{FEFF}{}", serde_json::to_string_pretty(&payload).unwrap());
+        std::fs::write(cartridges::registry_file_path(&temp_dir), bom_json)
+            .expect("write BOM registry");
+
+        let reg = load_registry(&temp_dir, &default_path);
+        assert_eq!(reg.recent_paths.len(), 2);
+        assert_eq!(
+            get_project_binding(&reg, &custom_path).as_deref(),
+            Some("D:\\AetherForge")
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_numeric_thousands_do_not_trigger_false_contradiction() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-num-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("num.brain");
+        let db = BrainDatabase::create_cartridge(&db_path, false).expect("create clean db");
+
+        // Unrelated domain configs with `80,000` vs `950, 30, 120, 10, 50` must NOT conflict
+        queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Rebirth Ladder & Persistent Perks".to_string(),
+                content: "CombatConfig.GetRebirthCost scales from 80,000 Aether to 360B; RebirthPerks cost 1..5 tokens.".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("commit rebirth");
+
+        let pets = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Pet Eggs, Pity System & 120-Form Codex".to_string(),
+                content: "PetsConfig defines 5 eggs (950 Aether), 30 pets x 4 Tiers = 120 forms, EggPity at 10 Epic+ and 50 Mythic.".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("commit pets");
+        assert!(
+            pets.contradiction_flags.is_empty(),
+            "unrelated 80,000 vs 950/30/120 must not trigger false contradiction: {:?}",
+            pets.contradiction_flags
+        );
+
+        // Explicit keyed parameter change (LOCK_TIMEOUT = 180s -> LOCK_TIMEOUT = 300s) MUST conflict
+        let ds_old = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "DataStore Session Locking".to_string(),
+                content: "DataManager UpdateAsync uses LOCK_TIMEOUT = 180s and AUTOSAVE_INTERVAL = 90s.".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("commit datastore old");
+
+        let ds_new = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "DataStore Session Locking Update".to_string(),
+                content: "DataManager UpdateAsync uses LOCK_TIMEOUT = 300s and AUTOSAVE_INTERVAL = 120s.".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("commit datastore new");
+        assert!(
+            !ds_new.contradiction_flags.is_empty(),
+            "LOCK_TIMEOUT = 180s -> 300s should trigger parameter contradiction"
+        );
+        let revs = queries::load_node_revisions(&db, &ds_old.node.id).expect("load revisions");
+        assert_eq!(revs.len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_2hop_clique_does_not_outrank_strong_fts_match() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-hop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("hop.brain");
+        let db = BrainDatabase::create_cartridge(&db_path, false).expect("create clean db");
+
+        let hub = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "3D Craft & Standards".to_string(),
+                content: "Z-fighting prevention and albedo caps across worlds.".to_string(),
+                node_type: NodeType::Core,
+                pinned: Some(true),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("hub");
+
+        let ep1 = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Fix Cross-World Snap-Back Bug".to_string(),
+                content: "Reset lastSafeGroundCF when teleporting between worlds and boss arenas.".to_string(),
+                node_type: NodeType::Episodic,
+                pinned: Some(false),
+                link_to_id: Some(hub.node.id.clone()),
+                relation: Some(EdgeRelation::RelatesTo),
+            },
+        )
+        .expect("ep1");
+
+        let ep2 = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Fix Boss Model Billboard Offset".to_string(),
+                content: "Raised BillboardOffset above tall boss crowns in arenas.".to_string(),
+                node_type: NodeType::Episodic,
+                pinned: Some(false),
+                link_to_id: Some(ep1.node.id.clone()),
+                relation: Some(EdgeRelation::RelatesTo),
+            },
+        )
+        .expect("ep2");
+
+        // Episodic -> episodic must NOT infer `fixes`
+        assert!(
+            !ep2.linked_nodes
+                .iter()
+                .any(|l| l.id == ep1.node.id && l.relation == EdgeRelation::Fixes),
+            "episodic bugfix should not infer `fixes` edge to another episodic bugfix"
+        );
+
+        let ep3 = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Fix UI Modal Lock".to_string(),
+                content: "Only direct children register as modals over world banners.".to_string(),
+                node_type: NodeType::Episodic,
+                pinned: Some(false),
+                link_to_id: Some(ep1.node.id.clone()),
+                relation: Some(EdgeRelation::RelatesTo),
+            },
+        )
+        .expect("ep3");
+        queries::link_nodes(&db, &ep2.node.id, &hub.node.id, EdgeRelation::RelatesTo).expect("link");
+        queries::link_nodes(&db, &ep3.node.id, &ep2.node.id, EdgeRelation::RelatesTo).expect("link");
+
+        let target = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Endgame Rift Trials, WinterCitadel Co-Op & Fall-Recovery".to_string(),
+                content: "WinterCitadel and RiftSanctuary run shared Co-Op boss encounters with HP scaling and Dash i-frames.".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("target");
+
+        let recall = queries::hybrid_recall(
+            &db,
+            "Co-op boss HP scaling WinterCitadel RiftSanctuary Dash i-frames",
+            4,
+            0.1,
+        )
+        .expect("recall");
+        assert_eq!(
+            recall.hits.first().map(|h| h.node.id.as_str()),
+            Some(target.node.id.as_str()),
+            "strong direct FTS5/term match must rank #1 over episodic clique; got: {:?}",
+            recall.hits.iter().map(|h| (&h.node.title, h.hop, h.score)).collect::<Vec<_>>()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bilingual_ru_en_and_short_tag_recall() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-bi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("bilingual.brain");
+        let db = BrainDatabase::create_cartridge(&db_path, false).expect("create clean db");
+
+        let monetization = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Monetization, Donation Shop & Receipt Deduplication".to_string(),
+                content: "RobuxOnly server enforcement blocks shard buyout of GamePasses; ProcessReceipt deduplicates receipts #shop #security.".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("monetization");
+
+        let snapback = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Fix Cross-World lastSafeGroundCF Snap-Back Bug".to_string(),
+                content: "Fixed bug where teleporting between worlds snapped player back to previous island.".to_string(),
+                node_type: NodeType::Episodic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("snapback");
+
+        let ui_limit = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "UI Layout, Luau 200-Local Limit & QA Gate".to_string(),
+                content: "Extract modules from UIController to stay under Luau 200 local variable register limit and fix modal frames.".to_string(),
+                node_type: NodeType::Core,
+                pinned: Some(true),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("ui_limit");
+
+        let r1 = queries::hybrid_recall(
+            &db,
+            "монетизация донат магазин защита от накрутки чеков",
+            3,
+            0.1,
+        )
+        .expect("r1");
+        assert!(
+            r1.matched_node_ids.contains(&monetization.node.id),
+            "RU monetization query should match EN monetization node; got {:?}",
+            r1.hits.iter().map(|h| &h.node.title).collect::<Vec<_>>()
+        );
+
+        let r2 = queries::hybrid_recall(
+            &db,
+            "почему игрока телепортировало обратно на предыдущий остров при смене мира",
+            3,
+            0.1,
+        )
+        .expect("r2");
+        assert!(
+            r2.matched_node_ids.contains(&snapback.node.id),
+            "RU teleport snap-back query should match EN bugfix node; got {:?}",
+            r2.hits.iter().map(|h| &h.node.title).collect::<Vec<_>>()
+        );
+
+        let r3 = queries::hybrid_recall(
+            &db,
+            "ограничение количества локальных переменных в скрипте интерфейса и рамки модальных окон",
+            3,
+            0.1,
+        )
+        .expect("r3");
+        assert!(
+            r3.matched_node_ids.contains(&ui_limit.node.id),
+            "RU UI local variable limit query should match EN UI node; got {:?}",
+            r3.hits.iter().map(|h| &h.node.title).collect::<Vec<_>>()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_mcp_sleep_revisions_and_status_tools() {
+        let db = BrainDatabase::open_in_memory().expect("in-memory db");
+        let emitter = NoopPulseEmitter;
+
+        let first = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "API Port Rule".to_string(),
+                content: "Gateway port = 3000".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("first");
+
+        let _ = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_commit",
+                    "arguments": {
+                        "title": "API Port Update",
+                        "content": "Gateway port = 8080",
+                        "nodeType": "semantic"
+                    }
+                }
+            }),
+        )
+        .expect("conflict commit");
+
+        let rev_resp = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_revisions",
+                    "arguments": { "nodeId": first.node.id }
+                }
+            }),
+        )
+        .expect("memory_revisions resp");
+        let rev_json: Value = serde_json::from_str(
+            rev_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse revisions");
+        assert!(rev_json["revisionCount"].as_u64().unwrap_or(0) >= 1);
+
+        let status_resp = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_status",
+                    "arguments": { "limit": 5 }
+                }
+            }),
+        )
+        .expect("memory_status resp");
+        let status_json: Value = serde_json::from_str(
+            status_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse status");
+        assert!(status_json["nodeCount"].as_u64().unwrap_or(0) >= 10);
+        assert!(status_json["revisionCount"].as_u64().unwrap_or(0) >= 1);
+
+        let sleep_resp = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_sleep",
+                    "arguments": {}
+                }
+            }),
+        )
+        .expect("memory_sleep resp");
+        let sleep_json: Value = serde_json::from_str(
+            sleep_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse sleep");
+        assert!(sleep_json["report"]["durationMs"].as_u64().is_some());
     }
 }

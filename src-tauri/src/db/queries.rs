@@ -463,6 +463,52 @@ pub fn load_graph_snapshot(db: &BrainDatabase) -> Result<GraphSnapshot, DbError>
     })
 }
 
+pub fn load_node_by_id(
+    db: &BrainDatabase,
+    id: &str,
+) -> Result<Option<MemoryNodeRecord>, DbError> {
+    db.with_conn(|conn| load_node_by_id_conn(conn, id))
+}
+
+pub fn load_recent_revisions(
+    db: &BrainDatabase,
+    limit: usize,
+) -> Result<Vec<NodeRevisionRecord>, DbError> {
+    let clamped = limit.clamp(1, 50) as i64;
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, node_id, superseded_by_id, reason, previous_title, previous_content, created_at
+                FROM node_revisions
+                ORDER BY created_at DESC
+                LIMIT ?1
+                "#,
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![clamped], |row| {
+                Ok(NodeRevisionRecord {
+                    id: row.get(0)?,
+                    node_id: row.get(1)?,
+                    superseded_by_id: row.get(2)?,
+                    reason: row.get(3)?,
+                    previous_title: row.get(4)?,
+                    previous_content: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+        }
+        Ok(out)
+    })
+}
+
 pub fn load_node_revisions(
     db: &BrainDatabase,
     node_id: &str,
@@ -799,7 +845,7 @@ pub fn commit_node(
                 continue;
             }
             let qualifies =
-                *combined >= 0.14 || *vec_sim >= 0.20 || *lex_overlap >= 0.16 || *shared_terms >= 2;
+                *combined >= 0.17 || *vec_sim >= 0.23 || *lex_overlap >= 0.17 || *shared_terms >= 3;
             if !qualifies && !(created_edges.is_empty() && *vec_sim >= 0.12 && auto_added == 0) {
                 continue;
             }
@@ -1119,6 +1165,7 @@ pub fn hybrid_recall(
         }
 
         let lower_q = cleaned.to_lowercase();
+        let query_terms = extract_query_terms(cleaned);
         let mut candidate_scores: HashMap<String, f64> = HashMap::new();
 
         for (id, node) in &node_map {
@@ -1129,16 +1176,44 @@ pub fn hybrid_recall(
                 &[vec_ranks.get(id).copied(), fts_ranks.get(id).copied()],
                 RRF_K,
             );
-            let lexical_bonus = if node.title.to_lowercase().contains(&lower_q) {
+            let title_lower = node.title.to_lowercase();
+            let content_lower = node.content.to_lowercase();
+
+            let exact_bonus = if title_lower.contains(&lower_q) {
                 0.035
-            } else if node.content.to_lowercase().contains(&lower_q) {
+            } else if content_lower.contains(&lower_q) {
                 0.015
             } else {
                 0.0
             };
+
+            let term_bonus = if query_terms.is_empty() {
+                0.0
+            } else {
+                let total = query_terms.len() as f64;
+                let title_hits = query_terms
+                    .iter()
+                    .filter(|t| title_lower.contains(t.as_str()))
+                    .count() as f64;
+                let content_hits = query_terms
+                    .iter()
+                    .filter(|t| content_lower.contains(t.as_str()))
+                    .count() as f64;
+                (title_hits / total) * 0.024 + (content_hits / total) * 0.014
+            };
+
+            let lexical_bonus = exact_bonus + term_bonus;
             let base = (rrf + lexical_bonus) * (0.4 + 0.6 * node.retention);
             if rrf > 0.0 || lexical_bonus > 0.0 {
                 candidate_scores.insert(id.clone(), base);
+            }
+        }
+
+        let mut degree_map: HashMap<&str, usize> = HashMap::new();
+        for edge in &all_edges {
+            if edge.weight >= MIN_TRAVERSAL_WEIGHT {
+                *degree_map.entry(edge.source_id.as_str()).or_insert(0) += 1;
+                *degree_map.entry(edge.target_id.as_str()).or_insert(0) += 1;
             }
         }
 
@@ -1146,13 +1221,18 @@ pub fn hybrid_recall(
         seed_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
         seed_sorted.truncate(max_results);
 
+        let seed_ids: HashSet<String> = seed_sorted.iter().map(|(id, _)| id.clone()).collect();
+        let max_seed_score = seed_sorted.first().map(|(_, s)| *s).unwrap_or(0.0);
+
         let mut hop_map: HashMap<String, u8> =
             seed_sorted.iter().map(|(id, _)| (id.clone(), 0)).collect();
         let mut activated_edge_keys: Vec<String> = Vec::new();
         let mut frontier: Vec<(String, f64)> = seed_sorted.clone();
+        let mut best_graph_bonus: HashMap<String, f64> = HashMap::new();
 
         for hop in 1_u8..=2 {
             let mut next_frontier: Vec<(String, f64)> = Vec::new();
+            let mut expanded_this_hop: HashSet<String> = HashSet::new();
             for (src_id, src_score) in &frontier {
                 for edge in &all_edges {
                     if edge.weight < MIN_TRAVERSAL_WEIGHT {
@@ -1170,22 +1250,47 @@ pub fn hybrid_recall(
                         if neighbor_node.retention < min_retention {
                             continue;
                         }
-                        let propagated =
-                            src_score * edge.weight * (if hop == 1 { 0.55 } else { 0.25 });
+                        let is_seed = seed_ids.contains(neighbor_id);
+                        if hop == 2 && is_seed {
+                            // Never bounce 2-hop cliques back onto hop-0 seeds
+                            continue;
+                        }
+
+                        let deg = (*degree_map.get(neighbor_id.as_str()).unwrap_or(&1)).max(1) as f64;
+                        let hub_damp = 1.0 / (1.0 + 0.45 * (deg - 1.0)).sqrt();
+                        let hop_decay = if hop == 1 { 0.45 } else { 0.18 };
+                        let propagated = src_score * edge.weight * hop_decay * hub_damp;
+
                         let edge_key = format!("{}->{}", edge.source_id, edge.target_id);
                         if !activated_edge_keys.contains(&edge_key) {
                             activated_edge_keys.push(edge_key);
                         }
-                        let entry = candidate_scores.entry(neighbor_id.clone()).or_insert(0.0);
-                        *entry += propagated;
+
+                        let prev_best = best_graph_bonus.get(neighbor_id).copied().unwrap_or(0.0);
+                        if propagated > prev_best {
+                            best_graph_bonus.insert(neighbor_id.clone(), propagated);
+                        }
                         hop_map.entry(neighbor_id.clone()).or_insert(hop);
-                        if hop == 1 {
+                        if hop == 1 && !is_seed && expanded_this_hop.insert(neighbor_id.clone()) {
                             next_frontier.push((neighbor_id.clone(), propagated));
                         }
                     }
                 }
             }
             frontier = next_frontier;
+        }
+
+        for (id, graph_bonus) in best_graph_bonus {
+            if let Some(base) = candidate_scores.get_mut(&id) {
+                // Existing hop-0 or direct candidates get at most a bounded 12% synergy boost
+                *base += graph_bonus.min(*base * 0.12);
+            } else {
+                // Pure 1-2 hop graph discoveries stay capped below the strongest direct seed hit
+                let capped = graph_bonus.min(max_seed_score * 0.65);
+                if capped > 0.0 {
+                    candidate_scores.insert(id, capped);
+                }
+            }
         }
 
         let mut ranked: Vec<(String, f64)> = candidate_scores.into_iter().collect();
@@ -1390,13 +1495,75 @@ fn fts_search_conn(
     Ok(out)
 }
 
+fn extract_query_terms(raw: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for ident in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let lower = ident.to_lowercase();
+        if lower.chars().count() >= 2 && !crate::brain::embedder::is_stopword(&lower) {
+            if seen.insert(lower.clone()) {
+                terms.push(lower);
+            }
+        }
+        for sub in crate::brain::embedder::split_identifier_parts(ident) {
+            let sub_lower = sub.to_lowercase();
+            if sub_lower.chars().count() >= 2
+                && !crate::brain::embedder::is_stopword(&sub_lower)
+                && seen.insert(sub_lower.clone())
+            {
+                terms.push(sub_lower);
+            }
+        }
+    }
+    terms
+}
+
 fn build_fts_query(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| t.chars().count() >= 2)
-        .map(|t| format!("\"{}\"*", t.replace('"', "")))
-        .collect();
-    tokens.join(" OR ")
+    let mut clauses: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut fallback: Vec<String> = Vec::new();
+
+    for ident in raw.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let clean = ident.replace('"', "");
+        let char_len = clean.chars().count();
+        if char_len < 2 {
+            continue;
+        }
+        let lower = clean.to_lowercase();
+        if !crate::brain::embedder::is_stopword(&lower) {
+            if seen.insert(lower.clone()) {
+                let clause = if char_len == 2 {
+                    format!("\"{clean}\"")
+                } else {
+                    format!("\"{clean}\"*")
+                };
+                clauses.push(clause);
+            }
+            for sub in crate::brain::embedder::split_identifier_parts(&clean) {
+                let sub_len = sub.chars().count();
+                let sub_lower = sub.to_lowercase();
+                if sub_len >= 2
+                    && !crate::brain::embedder::is_stopword(&sub_lower)
+                    && seen.insert(sub_lower)
+                {
+                    let clause = if sub_len == 2 {
+                        format!("\"{sub}\"")
+                    } else {
+                        format!("\"{sub}\"*")
+                    };
+                    clauses.push(clause);
+                }
+            }
+        } else {
+            fallback.push(format!("\"{clean}\""));
+        }
+    }
+
+    if clauses.is_empty() {
+        fallback.join(" OR ")
+    } else {
+        clauses.join(" OR ")
+    }
 }
 
 fn insert_edge_tx(
@@ -1470,17 +1637,133 @@ fn auto_link_term_score(a: &str, b: &str) -> (f64, usize) {
     ((dice * 0.5 + overlap * 0.5).clamp(0.0, 1.0), inter)
 }
 
-fn extract_port_or_version_tokens(text: &str) -> Vec<String> {
-    text.to_lowercase()
+/// Joins ASCII thousands-separated integers like `80,000` -> `80000` so they are
+/// never split into separate tokens (`80` and `000`).
+fn normalize_thousands_commas(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if c == ',' {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_three_digits = i + 3 < chars.len()
+                && chars[i + 1].is_ascii_digit()
+                && chars[i + 2].is_ascii_digit()
+                && chars[i + 3].is_ascii_digit()
+                && !chars.get(i + 4).is_some_and(|n| n.is_ascii_digit());
+            if prev_digit && next_three_digits {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn canonical_param_keyword(raw: &str) -> Option<&'static str> {
+    let tok = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+    if tok.is_empty() {
+        return None;
+    }
+    match tok {
+        "port" | "порт" | "порту" | "порта" => Some("port"),
+        "timeout" | "lock_timeout" | "таймаут" => Some("timeout"),
+        "interval" | "autosave_interval" | "интервал" => Some("interval"),
+        "ttl" => Some("ttl"),
+        "limit" | "max" | "cap" | "лимит" | "потолок" | "ограничение" => Some("limit"),
+        "cooldown" | "delay" | "задержка" | "кулдаун" => Some("cooldown"),
+        "version" | "ver" | "версия" => Some("version"),
+        "workers" | "threads" | "воркеров" | "потоков" => Some("concurrency"),
+        "retries" | "retry" | "попыток" => Some("retries"),
+        "processedreceipts" | "receipts" => Some("receipts"),
+        _ => None,
+    }
+}
+
+fn parse_numeric_token(raw: &str) -> Option<String> {
+    let stripped = raw.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '`' | '"' | '\'' | '.'));
+    let digits: String = stripped
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() || !(2..=7).contains(&digits.len()) {
+        return None;
+    }
+    let rest = &stripped[digits.len()..];
+    if rest.is_empty()
+        || matches!(
+            rest,
+            "s" | "ms" | "sec" | "m" | "min" | "h" | "с" | "мс" | "сек" | "мин" | "ч" | "mb" | "gb" | "kb" | "px"
+        )
+    {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Extracts `(parameter_anchor, numeric_value)` pairs from explicit `KEY = NUM`, `KEY: NUM`,
+/// or `<param_keyword> NUM` expressions so unrelated game/config numbers never collide.
+fn extract_keyed_numeric_params(text: &str) -> Vec<(String, String)> {
+    let normalized = normalize_thousands_commas(&text.to_lowercase());
+    let words: Vec<&str> = normalized
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`'))
-        .filter(|tok| {
-            let trimmed = tok.trim_matches(':');
-            !trimmed.is_empty()
-                && trimmed.chars().all(|ch| ch.is_ascii_digit())
-                && (2..=5).contains(&trimmed.len())
-        })
-        .map(ToString::to_string)
-        .collect()
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let mut params_out: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for i in 0..words.len() {
+        let w = words[i];
+        // Pattern 1: `key=123` or `key:123` (skip bare `=` / `:` so Pattern 2 handles spaced assignments)
+        if w != "=" && w != ":" {
+            if let Some((lhs, rhs)) = w.split_once('=').or_else(|| w.split_once(':')) {
+                let key_clean = lhs.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+                if key_clean.chars().count() >= 2 {
+                    if let Some(num) = parse_numeric_token(rhs) {
+                        let key = canonical_param_keyword(key_clean)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| key_clean.to_string());
+                        if seen.insert((key.clone(), num.clone())) {
+                            params_out.push((key, num));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Pattern 2: `KEY = 123` (3-token assignment)
+        if (w == "=" || w == ":") && i > 0 && i + 1 < words.len() {
+            let key_clean = words[i - 1].trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if key_clean.chars().count() >= 2 {
+                if let Some(num) = parse_numeric_token(words[i + 1]) {
+                    let key = canonical_param_keyword(key_clean)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| key_clean.to_string());
+                    if seen.insert((key.clone(), num.clone())) {
+                        params_out.push((key, num));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Pattern 3: `<keyword> <number>` (e.g. `порт 3000`, `port 8080`, `timeout 15`)
+        if let Some(canon_key) = canonical_param_keyword(w) {
+            if let Some(next_word) = words.get(i + 1) {
+                if let Some(num) = parse_numeric_token(next_word) {
+                    let key = canon_key.to_string();
+                    if seen.insert((key.clone(), num.clone())) {
+                        params_out.push((key, num));
+                    }
+                }
+            }
+        }
+    }
+
+    params_out
 }
 
 fn detect_conflict(
@@ -1542,20 +1825,30 @@ fn detect_conflict(
         }
     }
 
-    // 3. Port or numeric parameter change on highly related nodes
-    let new_ports = extract_port_or_version_tokens(&new_text);
-    let old_ports = extract_port_or_version_tokens(&old_text);
-    if similarity >= 0.42 && !new_ports.is_empty() && !old_ports.is_empty() {
-        let changed: Vec<&String> = new_ports
-            .iter()
-            .filter(|p| !old_ports.contains(p))
-            .collect();
-        if !changed.is_empty() {
+    // 3. Keyed numeric parameter / port change on highly related nodes
+    let new_params = extract_keyed_numeric_params(&new_text);
+    let old_params = extract_keyed_numeric_params(&old_text);
+    if similarity >= 0.42 && !new_params.is_empty() && !old_params.is_empty() {
+        let mut diffs: Vec<(String, String, String)> = Vec::new();
+        for (k_new, v_new) in &new_params {
+            for (k_old, v_old) in &old_params {
+                if k_new == k_old && v_new != v_old {
+                    // Only report if the new value wasn't already present under that key in old_params
+                    let already_in_old = old_params.iter().any(|(k, v)| k == k_new && v == v_new);
+                    if !already_in_old {
+                        diffs.push((k_new.clone(), v_old.clone(), v_new.clone()));
+                    }
+                }
+            }
+        }
+        if !diffs.is_empty() {
+            let old_summary: Vec<String> = diffs.iter().map(|(k, o, _)| format!("{k}={o}")).collect();
+            let new_summary: Vec<String> = diffs.iter().map(|(k, _, n)| format!("{k}={n}")).collect();
             return Some((
                 format!(
                     "Изменение числового параметра/порта ({} → {}) в теме «{}»",
-                    old_ports.join(", "),
-                    new_ports.join(", "),
+                    old_summary.join(", "),
+                    new_summary.join(", "),
                     existing.title
                 ),
                 "medium".to_string(),
@@ -1576,7 +1869,7 @@ fn infer_edge_relation(
         "fix", "fixed", "fixes", "bugfix", "hotfix", "patch", "workaround", "resolved",
         "исправ", "почин", "фикс", "баг", "ошибк", "устран", "решен",
     ];
-    if fix_cues.iter().any(|c| text.contains(c)) {
+    if existing.node_type != NodeType::Episodic && fix_cues.iter().any(|c| text.contains(c)) {
         return (
             EdgeRelation::Fixes,
             format!("Исправление / решение для «{}»", existing.title),

@@ -1,0 +1,24 @@
+# Rust / Tauri build artifacts
+target/
+WixTools/
+
+# Temporary test databases & local brain snapshots
+*.brain
+*.brain-wal
+*.brain-shm
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+cartridges.json
+cartridges/
+
+# Logs & local secrets
+*.log
+.env
+.env.*
+*.pem
+*.key

@@ -1,0 +1,269 @@
+<script lang="ts">
+  import { brainStore } from '../stores/brainStore.svelte';
+
+  interface Props {
+    open: boolean;
+    onclose: () => void;
+  }
+
+  let { open, onclose }: Props = $props();
+  let newName = $state('');
+  let seedOnCreate = $state(false);
+  let busy = $state(false);
+  let confirmReset = $state<'none' | 'blank' | 'starter'>('none');
+  let errorMsg = $state('');
+
+  $effect(() => {
+    if (open) {
+      errorMsg = '';
+      confirmReset = 'none';
+      void brainStore.refreshCartridges();
+    }
+  });
+
+  function formatBytes(bytes: number): string {
+    if (bytes <= 0) return '0 KB';
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function handleCreate(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (!newName.trim()) return;
+    busy = true;
+    errorMsg = '';
+    try {
+      await brainStore.createCartridge(newName.trim(), seedOnCreate);
+      newName = '';
+      seedOnCreate = false;
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleSwitch(path: string): Promise<void> {
+    busy = true;
+    errorMsg = '';
+    try {
+      await brainStore.switchCartridge(path);
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleReset(seedStarter: boolean): Promise<void> {
+    busy = true;
+    errorMsg = '';
+    try {
+      await brainStore.resetActiveBrain(seedStarter);
+      confirmReset = 'none';
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+{#if open}
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Управление картриджами .brain"
+  >
+    <div
+      class="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-[#0c101a] text-slate-100 shadow-2xl"
+    >
+      <div class="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+        <div>
+          <h2 class="text-sm font-semibold text-slate-100">Картриджи и профили (.brain)</h2>
+          <p class="mt-0.5 text-xs text-slate-400">
+            Переключение между изолированными базами проектов/агентов, экспорт и сброс
+          </p>
+        </div>
+        <button
+          type="button"
+          onclick={onclose}
+          class="rounded-lg px-2.5 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+        >
+          Закрыть
+        </button>
+      </div>
+
+      <div class="flex-1 space-y-4 overflow-y-auto p-5">
+        {#if errorMsg}
+          <p class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            {errorMsg}
+          </p>
+        {/if}
+
+        <!-- Create New Cartridge -->
+        <form
+          onsubmit={handleCreate}
+          class="rounded-xl border border-slate-800 bg-[#06080d] p-3.5 space-y-2.5"
+        >
+          <p class="text-[11px] font-semibold tracking-wider text-cyan-400 uppercase">
+            Новый картридж проекта / агента
+          </p>
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              bind:value={newName}
+              placeholder="Имя профиля (напр. rust-backend или cursor-ops)..."
+              class="min-w-0 flex-1 rounded-lg border border-slate-700/80 bg-[#0c101a] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+            />
+            <label class="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+              <input
+                type="checkbox"
+                bind:checked={seedOnCreate}
+                class="h-3.5 w-3.5 accent-cyan-400"
+              />
+              Стартовые узлы
+            </label>
+            <button
+              type="submit"
+              disabled={busy || !newName.trim()}
+              class="rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-40"
+            >
+              Создать и открыть
+            </button>
+          </div>
+        </form>
+
+        <!-- Recent / Saved Cartridges -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <p class="text-xs font-medium text-slate-300">Недавние и сохранённые профили</p>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                onclick={() => brainStore.importCartridge()}
+                class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+              >
+                Открыть файл...
+              </button>
+              <button
+                type="button"
+                onclick={() => brainStore.exportCartridge()}
+                class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+              >
+                Экспорт VACUUM INTO...
+              </button>
+            </div>
+          </div>
+
+          {#if brainStore.cartridgeRegistry && brainStore.cartridgeRegistry.cartridges.length > 0}
+            <div class="space-y-1.5">
+              {#each brainStore.cartridgeRegistry.cartridges as item}
+                <div
+                  class="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 {item.isActive
+                    ? 'border-cyan-500/40 bg-cyan-500/10'
+                    : 'border-slate-800/90 bg-[#06080d]/70'}"
+                >
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-2">
+                      <span class="font-mono text-xs font-semibold text-slate-100">
+                        {item.name}
+                      </span>
+                      {#if item.isActive}
+                        <span
+                          class="rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-medium text-cyan-300"
+                        >
+                          Активен
+                        </span>
+                      {/if}
+                      {#if item.isDefault}
+                        <span class="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400">
+                          default
+                        </span>
+                      {/if}
+                    </div>
+                    <p class="mt-0.5 truncate font-mono text-[10px] text-slate-400" title={item.path}>
+                      {item.path}
+                    </p>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-3">
+                    <div class="text-right font-mono text-[11px] text-slate-400">
+                      <span class="text-slate-200">{item.nodeCount}</span> узл. · {formatBytes(item.sizeBytes)}
+                    </div>
+                    {#if !item.isActive}
+                      <button
+                        type="button"
+                        disabled={busy || !item.exists}
+                        onclick={() => handleSwitch(item.path)}
+                        class="rounded-lg bg-indigo-500/20 px-3 py-1 text-[11px] font-semibold text-indigo-200 ring-1 ring-indigo-400/35 hover:bg-indigo-500/30 disabled:opacity-40"
+                      >
+                        Переключить
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <p class="rounded-xl border border-slate-800 bg-[#06080d]/60 p-3 text-xs text-slate-400">
+              Активный картридж: <span class="font-mono text-cyan-300">{brainStore.activeBrainName}</span>
+            </p>
+          {/if}
+        </div>
+
+        <!-- Reset Active Brain -->
+        <div class="rounded-xl border border-rose-500/25 bg-rose-950/10 p-3.5 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="text-xs font-semibold text-rose-200">
+                Сброс текущего мозга ({brainStore.activeBrainName})
+              </p>
+              <p class="text-[11px] text-slate-400">
+                Очистит все узлы, синапсы, векторы и счётчики активного файла.
+              </p>
+            </div>
+            {#if confirmReset === 'none'}
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  onclick={() => (confirmReset = 'blank')}
+                  class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20"
+                >
+                  Очистить полностью
+                </button>
+                <button
+                  type="button"
+                  onclick={() => (confirmReset = 'starter')}
+                  class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  Сбросить к стартовому
+                </button>
+              </div>
+            {:else}
+              <div class="flex items-center gap-2">
+                <span class="text-[11px] text-rose-300">Подтвердить?</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onclick={() => handleReset(confirmReset === 'starter')}
+                  class="rounded-lg bg-rose-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-rose-400"
+                >
+                  Да, сбросить
+                </button>
+                <button
+                  type="button"
+                  onclick={() => (confirmReset = 'none')}
+                  class="rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800"
+                >
+                  Отмена
+                </button>
+              </div>
+            {/if}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}

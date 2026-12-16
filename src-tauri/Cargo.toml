@@ -1,0 +1,25 @@
+[package]
+name = "cortexgraph"
+version = "0.1.0"
+description = "Lightweight local neural long-term memory for AI agents"
+authors = ["CortexGraph"]
+edition = "2021"
+
+[lib]
+name = "cortexgraph_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+rusqlite = { version = "0.38", features = ["bundled", "vtab", "functions"] }
+sqlite-vec = "0.1.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["full"] }

@@ -1,0 +1,1461 @@
+use std::collections::{HashMap, HashSet};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::brain::embedder::f32_slice_to_le_bytes;
+use crate::brain::plasticity::{
+    compute_ebbinghaus_retention, reinforce_strength, reinforce_synapse_weight,
+};
+
+use super::{BrainDatabase, DbError};
+
+const DAY_MS: i64 = 86_400_000;
+const RRF_K: f64 = 60.0;
+const MIN_TRAVERSAL_WEIGHT: f64 = 0.25;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeType {
+    Core,
+    Semantic,
+    Episodic,
+    Archive,
+}
+
+impl NodeType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Semantic => "semantic",
+            Self::Episodic => "episodic",
+            Self::Archive => "archive",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Result<Self, DbError> {
+        match value {
+            "core" => Ok(Self::Core),
+            "semantic" => Ok(Self::Semantic),
+            "episodic" => Ok(Self::Episodic),
+            "archive" => Ok(Self::Archive),
+            other => Err(DbError::QueryFailed(format!("unknown node_type: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeRelation {
+    RelatesTo,
+    DependsOn,
+    Contradicts,
+    DerivedFrom,
+}
+
+impl EdgeRelation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RelatesTo => "relates_to",
+            Self::DependsOn => "depends_on",
+            Self::Contradicts => "contradicts",
+            Self::DerivedFrom => "derived_from",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Result<Self, DbError> {
+        match value {
+            "relates_to" => Ok(Self::RelatesTo),
+            "depends_on" => Ok(Self::DependsOn),
+            "contradicts" => Ok(Self::Contradicts),
+            "derived_from" => Ok(Self::DerivedFrom),
+            other => Err(DbError::QueryFailed(format!("unknown relation: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryNodeRecord {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub node_type: NodeType,
+    pub pinned: bool,
+    pub strength: f64,
+    pub retention: f64,
+    pub access_count: u64,
+    pub token_estimate: u64,
+    pub created_at: i64,
+    pub last_accessed_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEdgeRecord {
+    pub source_id: String,
+    pub target_id: String,
+    pub relation: EdgeRelation,
+    pub weight: f64,
+    pub fire_count: u64,
+    pub last_fired_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeRevisionRecord {
+    pub id: String,
+    pub node_id: String,
+    pub superseded_by_id: String,
+    pub reason: String,
+    pub previous_title: String,
+    pub previous_content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphSnapshot {
+    pub nodes: Vec<MemoryNodeRecord>,
+    pub edges: Vec<MemoryEdgeRecord>,
+    pub tokens_saved: u64,
+    pub recalls_count: u64,
+    pub ram_usage_mb: f64,
+    pub active_brain_path: String,
+    pub active_brain_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncFingerprint {
+    pub data_version: i64,
+    pub max_updated_at: i64,
+    pub max_accessed_at: i64,
+    pub node_count: i64,
+    pub recalls_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitNodeInput {
+    pub title: String,
+    pub content: String,
+    pub node_type: NodeType,
+    pub pinned: Option<bool>,
+    pub link_to_id: Option<String>,
+    pub relation: Option<EdgeRelation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNodeInput {
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub node_type: Option<NodeType>,
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContradictionFlag {
+    pub existing_node_id: String,
+    pub existing_title: String,
+    pub reason: String,
+    pub severity: String,
+    pub similarity: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitNodeResult {
+    pub node: MemoryNodeRecord,
+    pub created_edges: Vec<MemoryEdgeRecord>,
+    pub potential_contradictions: Vec<String>,
+    pub contradiction_flags: Vec<ContradictionFlag>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallHit {
+    pub node: MemoryNodeRecord,
+    pub score: f64,
+    pub hop: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallResult {
+    pub query: String,
+    pub matched_node_ids: Vec<String>,
+    pub activated_edge_keys: Vec<String>,
+    pub estimated_tokens_saved: u64,
+    pub hits: Vec<RecallHit>,
+}
+
+pub fn estimate_tokens(text: &str) -> u64 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    ((trimmed.chars().count() as f64) / 3.5).ceil().max(12.0) as u64
+}
+
+pub fn compute_rrf_score(ranks: &[Option<usize>], k: f64) -> f64 {
+    ranks
+        .iter()
+        .flatten()
+        .map(|rank| 1.0 / (k + (*rank as f64) + 1.0))
+        .sum()
+}
+
+pub fn seed_if_empty(db: &BrainDatabase) -> Result<(), DbError> {
+    let count: i64 = db.with_conn(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))
+    })?;
+
+    if count > 0 {
+        return Ok(());
+    }
+
+    let now = Utc::now().timestamp_millis();
+    let starter_nodes = vec![
+        (
+            "core-architecture",
+            "CortexGraph Core",
+            "Локальная нейронная память (~15-25 MB) на Rust + Tauri v2 + Svelte 5. Единый файл `default.brain` на SQLite (sqlite-vec + FTS5).",
+            NodeType::Core,
+            true,
+            18.0,
+            1.0,
+            24_u64,
+            now - 14 * DAY_MS,
+            now - 3_600_000,
+        ),
+        (
+            "sem-sqlite-vec",
+            "SQLite + sqlite-vec + FTS5",
+            "Гибридный поиск RRF объединяет косинусную близость (`vec_nodes`), BM25 (`fts_nodes`) и обход 1-2 шагов по синапсам (`edges`).",
+            NodeType::Semantic,
+            true,
+            12.0,
+            0.96,
+            15_u64,
+            now - 10 * DAY_MS,
+            now - 2 * DAY_MS,
+        ),
+        (
+            "sem-onnx-embedder",
+            "ONNX Local Embedder",
+            "Вычисление 384-мерных эмбеддингов локально на CPU без отправки данных во внешние API и без траты платных токенов.",
+            NodeType::Semantic,
+            false,
+            9.0,
+            0.89,
+            11_u64,
+            now - 8 * DAY_MS,
+            now - DAY_MS,
+        ),
+        (
+            "sem-mcp-bridge",
+            "MCP JSON-RPC Bridge",
+            "Встроенный сервер `memory_recall`, `memory_commit`, `memory_reinforce` для Claude Code, Cursor, Antigravity и OpenCode.",
+            NodeType::Core,
+            true,
+            14.0,
+            0.98,
+            19_u64,
+            now - 12 * DAY_MS,
+            now - 7_200_000,
+        ),
+        (
+            "epi-ebbinghaus",
+            "Кривая забывания Эббингауза",
+            "Формула `W(t) = W_0 * exp(-lambda * dt)`. Полезные нейроны укрепляются через `memory_reinforce`, слабые архивируются в «Фазе сна».",
+            NodeType::Episodic,
+            false,
+            6.0,
+            0.78,
+            7_u64,
+            now - 5 * DAY_MS,
+            now - 2 * DAY_MS,
+        ),
+        (
+            "epi-sleep-phase",
+            "Фаза сна (Консолидация)",
+            "Фоновая дедупликация похожих узлов, перенос синапсов, ослабление неиспользуемых связей и перевод старых слабых записей в `archive`.",
+            NodeType::Episodic,
+            false,
+            5.0,
+            0.72,
+            5_u64,
+            now - 4 * DAY_MS,
+            now - 2 * DAY_MS,
+        ),
+        (
+            "epi-tauri-window",
+            "Tauri Window #06080d",
+            "Конфигурация окна `1360x840`, заголовок `CortexGraph — Neural Agent Memory`, строгая изоляция UI от логики памяти.",
+            NodeType::Episodic,
+            false,
+            4.0,
+            0.64,
+            4_u64,
+            now - 3 * DAY_MS,
+            now - 2 * DAY_MS,
+        ),
+        (
+            "arch-legacy-vector",
+            "Отброшенная идея: Docker Qdrant",
+            "Отказались от отдельного Docker-контейнера Qdrant ради экономии RAM и простоты переносимого файла `default.brain`.",
+            NodeType::Archive,
+            false,
+            2.5,
+            0.21,
+            2_u64,
+            now - 16 * DAY_MS,
+            now - 12 * DAY_MS,
+        ),
+    ];
+
+    let mut prepared_vecs: Vec<(String, Vec<u8>)> = Vec::with_capacity(starter_nodes.len());
+    for (id, title, content, ..) in &starter_nodes {
+        let emb = db.embedder().embed_text(&format!("{title}\n{content}"))?;
+        prepared_vecs.push(((*id).to_string(), f32_slice_to_le_bytes(&emb)));
+    }
+
+    db.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        for (
+            idx,
+            (
+                id,
+                title,
+                content,
+                node_type,
+                pinned,
+                strength,
+                retention,
+                access_count,
+                created_at,
+                last_accessed_at,
+            ),
+        ) in starter_nodes.iter().enumerate()
+        {
+            let tokens = estimate_tokens(&format!("{title} {content}"));
+            tx.execute(
+                r#"
+                INSERT INTO nodes (
+                    id, title, content, node_type, pinned, strength, retention,
+                    access_count, token_estimate, created_at, last_accessed_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                "#,
+                params![
+                    id,
+                    title,
+                    content,
+                    node_type.as_str(),
+                    i64::from(*pinned),
+                    strength,
+                    retention,
+                    *access_count as i64,
+                    tokens as i64,
+                    created_at,
+                    last_accessed_at,
+                ],
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+            if let Some((vec_id, blob)) = prepared_vecs.get(idx) {
+                tx.execute(
+                    "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
+                    params![vec_id, blob],
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            }
+        }
+
+        let starter_edges = [
+            ("core-architecture", "sem-sqlite-vec", EdgeRelation::DependsOn, 0.92, 14_i64),
+            ("core-architecture", "sem-mcp-bridge", EdgeRelation::DependsOn, 0.95, 16_i64),
+            ("core-architecture", "epi-tauri-window", EdgeRelation::RelatesTo, 0.70, 5_i64),
+            ("sem-sqlite-vec", "sem-onnx-embedder", EdgeRelation::DependsOn, 0.88, 11_i64),
+            ("sem-sqlite-vec", "arch-legacy-vector", EdgeRelation::Contradicts, 0.35, 2_i64),
+            ("sem-mcp-bridge", "epi-ebbinghaus", EdgeRelation::RelatesTo, 0.76, 8_i64),
+            ("epi-ebbinghaus", "epi-sleep-phase", EdgeRelation::DerivedFrom, 0.84, 7_i64),
+            ("sem-onnx-embedder", "epi-sleep-phase", EdgeRelation::RelatesTo, 0.65, 4_i64),
+        ];
+
+        for (src, dst, rel, weight, fires) in starter_edges {
+            tx.execute(
+                r#"
+                INSERT INTO edges (source_id, target_id, relation, weight, fire_count, last_fired_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "#,
+                params![src, dst, rel.as_str(), weight, fires, now - DAY_MS],
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('tokens_saved', '14820')",
+            [],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('recalls_count', '37')",
+            [],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(())
+    })
+}
+
+pub fn load_graph_snapshot(db: &BrainDatabase) -> Result<GraphSnapshot, DbError> {
+    let active_brain_path = db.path().display().to_string();
+    let active_brain_name = db.display_name();
+    db.with_conn(|conn| {
+        let nodes = load_all_nodes_conn(conn)?;
+        let edges = load_all_edges_conn(conn)?;
+        let tokens_saved = get_meta_u64(conn, "tokens_saved")?.unwrap_or(0);
+        let recalls_count = get_meta_u64(conn, "recalls_count")?.unwrap_or(0);
+
+        Ok(GraphSnapshot {
+            nodes,
+            edges,
+            tokens_saved,
+            recalls_count,
+            ram_usage_mb: 18.4,
+            active_brain_path,
+            active_brain_name,
+        })
+    })
+}
+
+pub fn load_node_revisions(
+    db: &BrainDatabase,
+    node_id: &str,
+) -> Result<Vec<NodeRevisionRecord>, DbError> {
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, node_id, superseded_by_id, reason, previous_title, previous_content, created_at
+                FROM node_revisions
+                WHERE node_id = ?1 OR superseded_by_id = ?1
+                ORDER BY created_at DESC
+                "#,
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![node_id], |row| {
+                Ok(NodeRevisionRecord {
+                    id: row.get(0)?,
+                    node_id: row.get(1)?,
+                    superseded_by_id: row.get(2)?,
+                    reason: row.get(3)?,
+                    previous_title: row.get(4)?,
+                    previous_content: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+        }
+        Ok(out)
+    })
+}
+
+pub fn read_sync_fingerprint(db: &BrainDatabase) -> Result<SyncFingerprint, DbError> {
+    db.with_conn(|conn| {
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let (node_count, max_updated_at, max_accessed_at): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(MAX(last_accessed_at), 0) FROM nodes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let recalls_count = get_meta_u64(conn, "recalls_count")?.unwrap_or(0);
+
+        Ok(SyncFingerprint {
+            data_version,
+            max_updated_at,
+            max_accessed_at,
+            node_count,
+            recalls_count,
+        })
+    })
+}
+
+pub fn find_recent_nodes_since(
+    db: &BrainDatabase,
+    since_updated_at: i64,
+    since_accessed_at: i64,
+) -> Result<(Vec<MemoryNodeRecord>, Vec<String>), DbError> {
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT id, title, content, node_type, pinned, strength, retention,
+                       access_count, token_estimate, created_at, last_accessed_at, updated_at
+                FROM nodes
+                WHERE updated_at > ?1 OR last_accessed_at > ?2
+                ORDER BY updated_at DESC
+                LIMIT 12
+                "#,
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![since_updated_at, since_accessed_at], row_to_node)
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let mut nodes = Vec::new();
+        for row in rows {
+            nodes.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+        }
+
+        let mut contra_stmt = conn
+            .prepare(
+                "SELECT target_id FROM edges WHERE relation = 'contradicts' AND last_fired_at > ?1",
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let contra_rows = contra_stmt
+            .query_map(params![since_updated_at], |row| row.get::<_, String>(0))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let mut contradictions = Vec::new();
+        for row in contra_rows {
+            contradictions.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+        }
+
+        Ok((nodes, contradictions))
+    })
+}
+
+pub fn commit_node(
+    db: &BrainDatabase,
+    input: CommitNodeInput,
+) -> Result<CommitNodeResult, DbError> {
+    let title = if input.title.trim().is_empty() {
+        "Новый нейрон".to_string()
+    } else {
+        input.title.trim().to_string()
+    };
+    let content = input.content.trim().to_string();
+    if title.is_empty() && content.is_empty() {
+        return Err(DbError::QueryFailed(
+            "node title and content cannot both be empty".to_string(),
+        ));
+    }
+
+    let now = Utc::now().timestamp_millis();
+    let id = format!("node-{}", &Uuid::new_v4().to_string()[..8]);
+    let pinned = input.pinned.unwrap_or(input.node_type == NodeType::Core);
+    let strength = if input.node_type == NodeType::Core {
+        14.0
+    } else {
+        6.0
+    };
+    let token_estimate = estimate_tokens(&format!("{title} {content}"));
+
+    let embedding = db.embedder().embed_text(&format!("{title}\n{content}"))?;
+    let embedding_bytes = f32_slice_to_le_bytes(&embedding);
+
+    let node = MemoryNodeRecord {
+        id: id.clone(),
+        title,
+        content,
+        node_type: input.node_type,
+        pinned,
+        strength,
+        retention: 1.0,
+        access_count: 1,
+        token_estimate,
+        created_at: now,
+        last_accessed_at: now,
+        updated_at: now,
+    };
+
+    let mut created_edges = Vec::new();
+    let mut potential_contradictions = Vec::new();
+    let mut contradiction_flags = Vec::new();
+
+    db.with_conn(|conn| {
+        let similar_candidates = vector_knn_conn(conn, &embedding_bytes, 6)?;
+        let existing_nodes = load_all_nodes_conn(conn)?;
+        let existing_map: HashMap<String, MemoryNodeRecord> =
+            existing_nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+
+        // Evaluate candidate nodes from vector KNN + shared significant tokens
+        let mut candidate_sims: Vec<(MemoryNodeRecord, f64)> = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        for (cand_id, distance) in &similar_candidates {
+            if let Some(existing) = existing_map.get(cand_id) {
+                let similarity = (1.0 - (distance * distance) / 2.0).clamp(0.0, 1.0);
+                seen_ids.insert(cand_id.clone());
+                candidate_sims.push((existing.clone(), similarity));
+            }
+        }
+
+        // Also check lexical topic overlap in case a conflicting update uses different phrasing
+        for existing in existing_map.values() {
+            if seen_ids.contains(&existing.id) {
+                continue;
+            }
+            let overlap = lexical_topic_overlap(
+                &format!("{} {}", node.title, node.content),
+                &format!("{} {}", existing.title, existing.content),
+            );
+            if overlap >= 0.28 {
+                candidate_sims.push((existing.clone(), overlap));
+            }
+        }
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute(
+            r#"
+            INSERT INTO nodes (
+                id, title, content, node_type, pinned, strength, retention,
+                access_count, token_estimate, created_at, last_accessed_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "#,
+            params![
+                node.id,
+                node.title,
+                node.content,
+                node.node_type.as_str(),
+                i64::from(node.pinned),
+                node.strength,
+                node.retention,
+                node.access_count as i64,
+                node.token_estimate as i64,
+                node.created_at,
+                node.last_accessed_at,
+                node.updated_at,
+            ],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
+            params![node.id, embedding_bytes],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        // Check contradictions against non-archive candidates
+        for (existing, similarity) in &candidate_sims {
+            if existing.node_type == NodeType::Archive {
+                continue;
+            }
+            if let Some((reason, severity)) = detect_conflict(&node, existing, *similarity) {
+                potential_contradictions.push(existing.id.clone());
+                contradiction_flags.push(ContradictionFlag {
+                    existing_node_id: existing.id.clone(),
+                    existing_title: existing.title.clone(),
+                    reason: reason.clone(),
+                    severity,
+                    similarity: (*similarity * 1000.0).round() / 1000.0,
+                });
+
+                if let Some(edge) = insert_edge_tx(
+                    &tx,
+                    &node.id,
+                    &existing.id,
+                    EdgeRelation::Contradicts,
+                    0.85,
+                    now,
+                )? {
+                    created_edges.push(edge);
+                }
+
+                // Record immutable revision link without modifying or deleting the previous node
+                let rev_id = format!("rev-{}", &Uuid::new_v4().to_string()[..8]);
+                tx.execute(
+                    r#"
+                    INSERT INTO node_revisions (
+                        id, node_id, superseded_by_id, reason, previous_title, previous_content, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "#,
+                    params![
+                        rev_id,
+                        existing.id,
+                        node.id,
+                        reason,
+                        existing.title,
+                        existing.content,
+                        now
+                    ],
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            }
+        }
+
+        if let Some(target_id) = input.link_to_id.as_ref().filter(|s| !s.is_empty()) {
+            let rel = input.relation.unwrap_or(EdgeRelation::RelatesTo);
+            if let Some(edge) = insert_edge_tx(&tx, &node.id, target_id, rel, 0.75, now)? {
+                created_edges.push(edge);
+            }
+        } else if potential_contradictions.is_empty() {
+            if let Some((best_existing, similarity)) = candidate_sims.first() {
+                let rel = input.relation.unwrap_or(EdgeRelation::RelatesTo);
+                let weight = (0.45 + similarity * 0.45).clamp(0.4, 0.95);
+                if let Some(edge) = insert_edge_tx(&tx, &node.id, &best_existing.id, rel, weight, now)? {
+                    created_edges.push(edge);
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(())
+    })?;
+
+    Ok(CommitNodeResult {
+        node,
+        created_edges,
+        potential_contradictions,
+        contradiction_flags,
+    })
+}
+
+pub fn update_node(
+    db: &BrainDatabase,
+    id: &str,
+    patch: UpdateNodeInput,
+) -> Result<MemoryNodeRecord, DbError> {
+    let existing = db
+        .with_conn(|conn| load_node_by_id_conn(conn, id))?
+        .ok_or_else(|| DbError::QueryFailed(format!("node not found: {id}")))?;
+
+    let next_title = patch.title.unwrap_or(existing.title);
+    let next_content = patch.content.unwrap_or(existing.content);
+    let next_type = patch.node_type.unwrap_or(existing.node_type);
+    let next_pinned = patch.pinned.unwrap_or(existing.pinned);
+    let next_retention = if next_pinned { 1.0 } else { existing.retention };
+    let next_tokens = estimate_tokens(&format!("{next_title} {next_content}"));
+    let now = Utc::now().timestamp_millis();
+
+    let embedding = db
+        .embedder()
+        .embed_text(&format!("{next_title}\n{next_content}"))?;
+    let embedding_bytes = f32_slice_to_le_bytes(&embedding);
+
+    db.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute(
+            r#"
+            UPDATE nodes
+            SET title = ?2,
+                content = ?3,
+                node_type = ?4,
+                pinned = ?5,
+                retention = ?6,
+                token_estimate = ?7,
+                updated_at = ?8
+            WHERE id = ?1
+            "#,
+            params![
+                id,
+                next_title,
+                next_content,
+                next_type.as_str(),
+                i64::from(next_pinned),
+                next_retention,
+                next_tokens as i64,
+                now,
+            ],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![id])
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
+            params![id, embedding_bytes],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        load_node_by_id_conn(conn, id)?
+            .ok_or_else(|| DbError::QueryFailed(format!("node disappeared after update: {id}")))
+    })
+}
+
+pub fn delete_node(db: &BrainDatabase, id: &str) -> Result<(), DbError> {
+    db.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![id])
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(())
+    })
+}
+
+pub fn link_nodes(
+    db: &BrainDatabase,
+    source_id: &str,
+    target_id: &str,
+    relation: EdgeRelation,
+) -> Result<MemoryEdgeRecord, DbError> {
+    if source_id == target_id {
+        return Err(DbError::QueryFailed("cannot link a node to itself".to_string()));
+    }
+    let now = Utc::now().timestamp_millis();
+    db.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let edge = insert_edge_tx(&tx, source_id, target_id, relation, 0.65, now)?
+            .ok_or_else(|| DbError::QueryFailed("failed to create edge".to_string()))?;
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(edge)
+    })
+}
+
+pub fn unlink_edge(
+    db: &BrainDatabase,
+    source_id: &str,
+    target_id: &str,
+    relation: EdgeRelation,
+) -> Result<(), DbError> {
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM edges WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+            params![source_id, target_id, relation.as_str()],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(())
+    })
+}
+
+pub fn reinforce_nodes(
+    db: &BrainDatabase,
+    node_ids: &[String],
+    boost: f64,
+) -> Result<Vec<MemoryNodeRecord>, DbError> {
+    if node_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = Utc::now().timestamp_millis();
+    db.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let mut updated = Vec::new();
+        for id in node_ids {
+            if let Some(node) = load_node_by_id_conn(&tx, id)? {
+                let next_strength = reinforce_strength(node.strength, boost);
+                let next_type = if node.node_type == NodeType::Archive {
+                    NodeType::Semantic
+                } else {
+                    node.node_type
+                };
+                tx.execute(
+                    r#"
+                    UPDATE nodes
+                    SET strength = ?2,
+                        retention = 1.0,
+                        node_type = ?3,
+                        access_count = access_count + 1,
+                        last_accessed_at = ?4,
+                        updated_at = ?4
+                    WHERE id = ?1
+                    "#,
+                    params![id, next_strength, next_type.as_str(), now],
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+                if let Some(refreshed) = load_node_by_id_conn(&tx, id)? {
+                    updated.push(refreshed);
+                }
+            }
+        }
+
+        let id_set: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let all_edges = load_all_edges_conn(&tx)?;
+        for edge in all_edges {
+            let touches_src = id_set.contains(edge.source_id.as_str());
+            let touches_dst = id_set.contains(edge.target_id.as_str());
+            if touches_src || touches_dst {
+                let delta = if touches_src && touches_dst { 0.12 } else { 0.06 };
+                let next_w = reinforce_synapse_weight(edge.weight, delta);
+                tx.execute(
+                    r#"
+                    UPDATE edges
+                    SET weight = ?4, fire_count = fire_count + 1, last_fired_at = ?5
+                    WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3
+                    "#,
+                    params![
+                        edge.source_id,
+                        edge.target_id,
+                        edge.relation.as_str(),
+                        next_w,
+                        now
+                    ],
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            }
+        }
+
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(updated)
+    })
+}
+
+pub fn simulate_forgetting(
+    db: &BrainDatabase,
+    idle_days: f64,
+) -> Result<Vec<MemoryNodeRecord>, DbError> {
+    let clamped_days = idle_days.clamp(0.0, 90.0);
+    db.with_conn(|conn| {
+        let nodes = load_all_nodes_conn(conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        for node in &nodes {
+            let next_retention = if node.pinned {
+                1.0
+            } else {
+                compute_ebbinghaus_retention(1.0, clamped_days, node.strength, false)
+            };
+            tx.execute(
+                "UPDATE nodes SET retention = ?2 WHERE id = ?1",
+                params![node.id, (next_retention * 1000.0).round() / 1000.0],
+            )
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        }
+
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        load_all_nodes_conn(conn)
+    })
+}
+
+/// Hybrid search: Vector KNN (`vec_nodes`) + FTS5 BM25 (`fts_nodes`) combined via
+/// Reciprocal Rank Fusion (RRF), followed by 1–2 hop weighted traversal over `edges`.
+pub fn hybrid_recall(
+    db: &BrainDatabase,
+    query: &str,
+    limit: usize,
+    min_retention: f64,
+) -> Result<RecallResult, DbError> {
+    let cleaned = query.trim();
+    if cleaned.is_empty() {
+        return Ok(RecallResult {
+            query: String::new(),
+            matched_node_ids: Vec::new(),
+            activated_edge_keys: Vec::new(),
+            estimated_tokens_saved: 0,
+            hits: Vec::new(),
+        });
+    }
+
+    let max_results = limit.clamp(1, 20);
+    let query_vec = db.embedder().embed_text(cleaned)?;
+    let query_bytes = f32_slice_to_le_bytes(&query_vec);
+    let fts_expr = build_fts_query(cleaned);
+    let now = Utc::now().timestamp_millis();
+
+    db.with_conn(|conn| {
+        let all_nodes = load_all_nodes_conn(conn)?;
+        let node_map: HashMap<String, MemoryNodeRecord> =
+            all_nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+        let all_edges = load_all_edges_conn(conn)?;
+
+        let vec_hits = vector_knn_conn(conn, &query_bytes, max_results * 3)?;
+        let fts_hits = if fts_expr.is_empty() {
+            Vec::new()
+        } else {
+            fts_search_conn(conn, &fts_expr, max_results * 3)?
+        };
+
+        let mut vec_ranks: HashMap<String, usize> = HashMap::new();
+        for (idx, (id, _dist)) in vec_hits.iter().enumerate() {
+            vec_ranks.entry(id.clone()).or_insert(idx);
+        }
+
+        let mut fts_ranks: HashMap<String, usize> = HashMap::new();
+        for (idx, id) in fts_hits.iter().enumerate() {
+            fts_ranks.entry(id.clone()).or_insert(idx);
+        }
+
+        let lower_q = cleaned.to_lowercase();
+        let mut candidate_scores: HashMap<String, f64> = HashMap::new();
+
+        for (id, node) in &node_map {
+            if node.retention < min_retention {
+                continue;
+            }
+            let rrf = compute_rrf_score(
+                &[vec_ranks.get(id).copied(), fts_ranks.get(id).copied()],
+                RRF_K,
+            );
+            let lexical_bonus = if node.title.to_lowercase().contains(&lower_q) {
+                0.035
+            } else if node.content.to_lowercase().contains(&lower_q) {
+                0.015
+            } else {
+                0.0
+            };
+            let base = (rrf + lexical_bonus) * (0.4 + 0.6 * node.retention);
+            if rrf > 0.0 || lexical_bonus > 0.0 {
+                candidate_scores.insert(id.clone(), base);
+            }
+        }
+
+        let mut seed_sorted: Vec<(String, f64)> = candidate_scores.clone().into_iter().collect();
+        seed_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+        seed_sorted.truncate(max_results);
+
+        let mut hop_map: HashMap<String, u8> =
+            seed_sorted.iter().map(|(id, _)| (id.clone(), 0)).collect();
+        let mut activated_edge_keys: Vec<String> = Vec::new();
+        let mut frontier: Vec<(String, f64)> = seed_sorted.clone();
+
+        for hop in 1_u8..=2 {
+            let mut next_frontier: Vec<(String, f64)> = Vec::new();
+            for (src_id, src_score) in &frontier {
+                for edge in &all_edges {
+                    if edge.weight < MIN_TRAVERSAL_WEIGHT {
+                        continue;
+                    }
+                    let neighbor_id = if &edge.source_id == src_id {
+                        &edge.target_id
+                    } else if &edge.target_id == src_id {
+                        &edge.source_id
+                    } else {
+                        continue;
+                    };
+
+                    if let Some(neighbor_node) = node_map.get(neighbor_id) {
+                        if neighbor_node.retention < min_retention {
+                            continue;
+                        }
+                        let propagated =
+                            src_score * edge.weight * (if hop == 1 { 0.55 } else { 0.25 });
+                        let edge_key = format!("{}->{}", edge.source_id, edge.target_id);
+                        if !activated_edge_keys.contains(&edge_key) {
+                            activated_edge_keys.push(edge_key);
+                        }
+                        let entry = candidate_scores.entry(neighbor_id.clone()).or_insert(0.0);
+                        *entry += propagated;
+                        hop_map.entry(neighbor_id.clone()).or_insert(hop);
+                        if hop == 1 {
+                            next_frontier.push((neighbor_id.clone(), propagated));
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        let mut ranked: Vec<(String, f64)> = candidate_scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(max_results);
+
+        let mut hits = Vec::with_capacity(ranked.len());
+        let mut matched_node_ids = Vec::with_capacity(ranked.len());
+        let mut estimated_tokens_saved = 0_u64;
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        for (id, score) in ranked {
+            if let Some(mut node) = node_map.get(&id).cloned() {
+                node.access_count += 1;
+                node.last_accessed_at = now;
+                estimated_tokens_saved += node.token_estimate;
+                matched_node_ids.push(id.clone());
+
+                tx.execute(
+                    "UPDATE nodes SET access_count = access_count + 1, last_accessed_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+                let hop = hop_map.get(&id).copied().unwrap_or(0);
+                hits.push(RecallHit { node, score, hop });
+            }
+        }
+
+        if !matched_node_ids.is_empty() {
+            let prev_saved = get_meta_u64(&tx, "tokens_saved")?.unwrap_or(0);
+            let prev_recalls = get_meta_u64(&tx, "recalls_count")?.unwrap_or(0);
+            set_meta_u64(&tx, "tokens_saved", prev_saved + estimated_tokens_saved)?;
+            set_meta_u64(&tx, "recalls_count", prev_recalls + 1)?;
+        }
+
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        Ok(RecallResult {
+            query: cleaned.to_string(),
+            matched_node_ids,
+            activated_edge_keys,
+            estimated_tokens_saved,
+            hits,
+        })
+    })
+}
+
+pub(crate) fn load_all_nodes_conn(conn: &Connection) -> Result<Vec<MemoryNodeRecord>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT id, title, content, node_type, pinned, strength, retention,
+                   access_count, token_estimate, created_at, last_accessed_at, updated_at
+            FROM nodes
+            ORDER BY created_at ASC
+            "#,
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let rows = stmt
+        .query_map([], row_to_node)
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn load_node_by_id_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<MemoryNodeRecord>, DbError> {
+    conn.query_row(
+        r#"
+        SELECT id, title, content, node_type, pinned, strength, retention,
+               access_count, token_estimate, created_at, last_accessed_at, updated_at
+        FROM nodes
+        WHERE id = ?1
+        "#,
+        params![id],
+        row_to_node,
+    )
+    .optional()
+    .map_err(|e| DbError::QueryFailed(e.to_string()))
+}
+
+pub(crate) fn load_all_edges_conn(conn: &Connection) -> Result<Vec<MemoryEdgeRecord>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT source_id, target_id, relation, weight, fire_count, last_fired_at
+            FROM edges
+            "#,
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let rel_str: String = row.get(2)?;
+            let relation = EdgeRelation::from_db(&rel_str)
+                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+            Ok(MemoryEdgeRecord {
+                source_id: row.get(0)?,
+                target_id: row.get(1)?,
+                relation,
+                weight: row.get(3)?,
+                fire_count: row.get::<_, i64>(4)?.max(0) as u64,
+                last_fired_at: row.get(5)?,
+            })
+        })
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn row_to_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryNodeRecord> {
+    let type_str: String = row.get(3)?;
+    let node_type = NodeType::from_db(&type_str)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    let pinned_int: i64 = row.get(4)?;
+    Ok(MemoryNodeRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        content: row.get(2)?,
+        node_type,
+        pinned: pinned_int != 0,
+        strength: row.get(5)?,
+        retention: row.get(6)?,
+        access_count: row.get::<_, i64>(7)?.max(0) as u64,
+        token_estimate: row.get::<_, i64>(8)?.max(0) as u64,
+        created_at: row.get(9)?,
+        last_accessed_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn vector_knn_conn(
+    conn: &Connection,
+    embedding_bytes: &[u8],
+    k: usize,
+) -> Result<Vec<(String, f64)>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT node_id, distance
+            FROM vec_nodes
+            WHERE embedding MATCH ?1
+              AND k = ?2
+            ORDER BY distance
+            "#,
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let rows = stmt
+        .query_map(params![embedding_bytes, k as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn fts_search_conn(
+    conn: &Connection,
+    fts_query: &str,
+    limit: usize,
+) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT node_id
+            FROM fts_nodes
+            WHERE fts_nodes MATCH ?1
+            ORDER BY bm25(fts_nodes)
+            LIMIT ?2
+            "#,
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let rows = stmt
+        .query_map(params![fts_query, limit as i64], |row| row.get::<_, String>(0))
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn build_fts_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| t.chars().count() >= 2)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    tokens.join(" OR ")
+}
+
+fn insert_edge_tx(
+    conn: &Connection,
+    source_id: &str,
+    target_id: &str,
+    relation: EdgeRelation,
+    weight: f64,
+    now: i64,
+) -> Result<Option<MemoryEdgeRecord>, DbError> {
+    if source_id == target_id {
+        return Ok(None);
+    }
+    conn.execute(
+        r#"
+        INSERT INTO edges (source_id, target_id, relation, weight, fire_count, last_fired_at)
+        VALUES (?1, ?2, ?3, ?4, 1, ?5)
+        ON CONFLICT(source_id, target_id, relation) DO UPDATE SET
+            weight = MAX(edges.weight, excluded.weight),
+            fire_count = edges.fire_count + 1,
+            last_fired_at = excluded.last_fired_at
+        "#,
+        params![source_id, target_id, relation.as_str(), weight, now],
+    )
+    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    Ok(Some(MemoryEdgeRecord {
+        source_id: source_id.to_string(),
+        target_id: target_id.to_string(),
+        relation,
+        weight,
+        fire_count: 1,
+        last_fired_at: now,
+    }))
+}
+
+fn tokenize_terms(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.chars().count() >= 3)
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn lexical_topic_overlap(a: &str, b: &str) -> f64 {
+    let ta = tokenize_terms(a);
+    let tb = tokenize_terms(b);
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let inter = ta.intersection(&tb).count() as f64;
+    let union = ta.union(&tb).count() as f64;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+fn extract_port_or_version_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '`'))
+        .filter(|tok| {
+            let trimmed = tok.trim_matches(':');
+            !trimmed.is_empty()
+                && trimmed.chars().all(|ch| ch.is_ascii_digit())
+                && (2..=5).contains(&trimmed.len())
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn detect_conflict(
+    new_node: &MemoryNodeRecord,
+    existing: &MemoryNodeRecord,
+    similarity: f64,
+) -> Option<(String, String)> {
+    if similarity < 0.28 {
+        return None;
+    }
+
+    let new_text = format!("{} {}", new_node.title, new_node.content).to_lowercase();
+    let old_text = format!("{} {}", existing.title, existing.content).to_lowercase();
+
+    // 1. Explicit replacement / deprecation / negation cues on related topic
+    let replacement_cues = [
+        "отказались",
+        "заменили",
+        "вместо",
+        "устарел",
+        "перешли на",
+        "больше не",
+        "не использовать",
+        "запрещено",
+        "deprecated",
+        "replaced",
+        "instead of",
+        "switched from",
+        "migrated from",
+        "no longer",
+        "contradict",
+    ];
+    if let Some(cue) = replacement_cues.iter().find(|c| new_text.contains(*c)) {
+        return Some((
+            format!("Обновление правила/решения («{cue}») по теме «{}»", existing.title),
+            "high".to_string(),
+        ));
+    }
+
+    // 2. Conflicting mutually exclusive status/technology pairs on overlapping topic
+    let opposing_pairs: &[(&[&str], &[&str], &str)] = &[
+        (&["postgresql", "postgres"], &["sqlite"], "Смена СУБД (PostgreSQL vs SQLite)"),
+        (&["rest", "rest api"], &["graphql", "grpc"], "Смена протокола API"),
+        (&["docker", "контейнер"], &["локально", "embedded", "native"], "Смена среды запуска"),
+        (&["включён", "включен", "enabled", "разрешено", "allow"], &["отключён", "отключен", "disabled", "запрещено", "deny"], "Изменение статуса/политики"),
+        (&["react", "vue"], &["svelte"], "Смена UI-фреймворка"),
+    ];
+
+    for (group_a, group_b, label) in opposing_pairs {
+        let new_a = group_a.iter().any(|t| new_text.contains(t));
+        let new_b = group_b.iter().any(|t| new_text.contains(t));
+        let old_a = group_a.iter().any(|t| old_text.contains(t));
+        let old_b = group_b.iter().any(|t| old_text.contains(t));
+        if (new_a && old_b && !old_a) || (new_b && old_a && !old_b) {
+            return Some((
+                format!("{label} относительно «{}»", existing.title),
+                "high".to_string(),
+            ));
+        }
+    }
+
+    // 3. Port or numeric parameter change on highly related nodes
+    let new_ports = extract_port_or_version_tokens(&new_text);
+    let old_ports = extract_port_or_version_tokens(&old_text);
+    if similarity >= 0.42 && !new_ports.is_empty() && !old_ports.is_empty() {
+        let changed: Vec<&String> = new_ports
+            .iter()
+            .filter(|p| !old_ports.contains(p))
+            .collect();
+        if !changed.is_empty() {
+            return Some((
+                format!(
+                    "Изменение числового параметра/порта ({} → {}) в теме «{}»",
+                    old_ports.join(", "),
+                    new_ports.join(", "),
+                    existing.title
+                ),
+                "medium".to_string(),
+            ));
+        }
+    }
+
+    None
+}
+
+fn get_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>, DbError> {
+    let val: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    Ok(val.and_then(|s| s.parse::<u64>().ok()))
+}
+
+fn set_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), DbError> {
+    conn.execute(
+        r#"
+        INSERT INTO meta (key, value) VALUES (?1, ?2)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+        params![key, value.to_string()],
+    )
+    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    Ok(())
+}

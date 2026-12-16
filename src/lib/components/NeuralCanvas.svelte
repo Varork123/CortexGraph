@@ -5,12 +5,29 @@
   const MAX_CANVAS_LABEL_CHARS = 36;
 
   const LAYER_FILTERS: Array<{ id: LayerFilter; label: string }> = [
-    { id: 'all', label: 'all' },
-    { id: 'core', label: 'core' },
-    { id: 'semantic', label: 'semantic' },
-    { id: 'episodic', label: 'episodic' },
-    { id: 'archive', label: 'archive' },
+    { id: 'all', label: 'Все' },
+    { id: 'core', label: 'Ядро' },
+    { id: 'semantic', label: 'Семантика' },
+    { id: 'episodic', label: 'Эпизоды' },
+    { id: 'archive', label: 'Архив' },
+    { id: 'conflicts', label: 'Конфликты' },
+    { id: 'at_risk', label: 'Под угрозой' },
   ];
+
+  const LAYER_LABELS: Record<NodeType, string> = {
+    core: 'Ядро',
+    semantic: 'Семантика',
+    episodic: 'Эпизоды',
+    archive: 'Архив',
+  };
+
+  let bulkTargetType = $state<NodeType>('semantic');
+  let confirmBulkDelete = $state(false);
+  let marqueeActive = $state(false);
+  let marqueeStartSX = 0;
+  let marqueeStartSY = 0;
+  let marqueeCurrSX = 0;
+  let marqueeCurrSY = 0;
 
   const NODE_COLORS: Record<NodeType, { fill: string; glow: string; ring: string }> = {
     core: {
@@ -456,9 +473,11 @@
     ctx.translate(-width / 2, -height / 2);
 
     const selectedId = brainStore.selectedNodeId;
+    const selectedSet = new Set(brainStore.selectedNodeIds);
     const highlighted = new Set(brainStore.highlightedNodeIds);
     const activatedEdgeKeys = new Set(brainStore.highlightedEdgeKeys);
-    const contradictions = new Set(brainStore.contradictionNodeIds);
+    const contradictions = brainStore.conflictNodeSet;
+    const staleNodes = brainStore.staleNodeSet;
     const searchMatched = new Set(brainStore.searchMatchedIds);
     const hasSearchQuery = brainStore.canvasSearch.trim().length > 0;
     const hasRecallHighlight = highlighted.size > 0;
@@ -585,11 +604,13 @@
       if (!sim) continue;
 
       const palette = NODE_COLORS[node.nodeType];
-      const isSelected = node.id === selectedId;
+      const isSelected = node.id === selectedId || selectedSet.has(node.id);
+      const isMultiSelected = selectedSet.size > 1 && selectedSet.has(node.id);
       const isHovered = node.id === hoveredNodeId;
       const isMatched = highlighted.has(node.id);
       const isSearchHit = searchMatched.has(node.id);
       const isContradiction = contradictions.has(node.id);
+      const isStale = staleNodes.has(node.id);
 
       let opacity = Math.max(0.24, Math.min(1, 0.25 + node.retention * 0.75));
       if (hasSearchQuery && !isSearchHit && !isSelected) {
@@ -604,10 +625,14 @@
       ctx.globalAlpha = opacity;
 
       if (isContradiction) {
-        const pulseScale = 0.5 + 0.5 * Math.sin(now / 180);
         ctx.beginPath();
-        ctx.arc(sim.x, sim.y, r + 10 + pulseScale * 4, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(244, 63, 94, 0.34)';
+        ctx.arc(sim.x, sim.y, r + 11, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.30)';
+        ctx.fill();
+      } else if (isStale) {
+        ctx.beginPath();
+        ctx.arc(sim.x, sim.y, r + 10, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.30)';
         ctx.fill();
       } else if (isSearchHit) {
         ctx.beginPath();
@@ -631,9 +656,24 @@
       ctx.fillStyle = palette.fill;
       ctx.fill();
 
+      if (isMultiSelected) {
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(sim.x, sim.y, r + 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       if (isContradiction) {
         ctx.lineWidth = 2.2;
         ctx.strokeStyle = '#fb7185';
+        ctx.stroke();
+      } else if (isStale) {
+        ctx.lineWidth = 2.0;
+        ctx.strokeStyle = '#fbbf24';
         ctx.stroke();
       } else if (isSearchHit) {
         ctx.lineWidth = 2.2;
@@ -655,7 +695,7 @@
     // Draw node labels in two passes (regular first, selected/hovered last) with backdrop pills
     for (let pass = 0; pass < 2; pass += 1) {
       for (const node of visibleNodes) {
-        const isSelected = node.id === selectedId;
+        const isSelected = node.id === selectedId || selectedSet.has(node.id);
         const isHovered = node.id === hoveredNodeId;
         const isPriority = isSelected || isHovered;
         if ((pass === 0 && isPriority) || (pass === 1 && !isPriority)) {
@@ -727,13 +767,30 @@
     }
 
     ctx.restore();
+
+    if (marqueeActive) {
+      const mx = Math.min(marqueeStartSX, marqueeCurrSX);
+      const my = Math.min(marqueeStartSY, marqueeCurrSY);
+      const mw = Math.abs(marqueeCurrSX - marqueeStartSX);
+      const mh = Math.abs(marqueeCurrSY - marqueeStartSY);
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.12)';
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 3]);
+      ctx.fillRect(mx, my, mw, mh);
+      ctx.strokeRect(mx, my, mw, mh);
+      ctx.restore();
+    }
+
     return (
       physicsActive ||
       cameraActive ||
       brainStore.pulses.length > 0 ||
       draggingId !== null ||
       panning ||
-      contradictions.size > 0
+      marqueeActive
     );
   }
 
@@ -787,6 +844,14 @@
     } else if (brainStore.linkingFromNodeId) {
       brainStore.cancelCanvasLink();
       scheduleDraw();
+    } else if (event.shiftKey || brainStore.multiSelectMode) {
+      marqueeActive = true;
+      marqueeStartSX = sx;
+      marqueeStartSY = sy;
+      marqueeCurrSX = sx;
+      marqueeCurrSY = sy;
+      canvasEl?.setPointerCapture(event.pointerId);
+      scheduleDraw();
     } else {
       panning = true;
       panStartX = sx;
@@ -811,6 +876,16 @@
         sim.y = wy + dragOffsetY;
         wakePhysics();
       }
+      return;
+    }
+
+    if (marqueeActive) {
+      marqueeCurrSX = sx;
+      marqueeCurrSY = sy;
+      if (Math.abs(sx - marqueeStartSX) > 4 || Math.abs(sy - marqueeStartSY) > 4) {
+        pointerMoved = true;
+      }
+      scheduleDraw();
       return;
     }
 
@@ -843,11 +918,43 @@
       if (!pointerMoved) {
         if (brainStore.linkingFromNodeId && draggingId !== brainStore.linkingFromNodeId) {
           void brainStore.completeCanvasLink(draggingId);
+        } else if (event.shiftKey || event.ctrlKey || event.metaKey || brainStore.multiSelectMode) {
+          brainStore.toggleNodeSelection(draggingId);
         } else {
           brainStore.selectNode(draggingId);
         }
       }
       draggingId = null;
+      if (canvasEl?.hasPointerCapture(event.pointerId)) {
+        canvasEl.releasePointerCapture(event.pointerId);
+      }
+      scheduleDraw();
+      return;
+    }
+
+    if (marqueeActive) {
+      marqueeActive = false;
+      if (pointerMoved) {
+        const w1 = screenToWorld(Math.min(marqueeStartSX, marqueeCurrSX), Math.min(marqueeStartSY, marqueeCurrSY));
+        const w2 = screenToWorld(Math.max(marqueeStartSX, marqueeCurrSX), Math.max(marqueeStartSY, marqueeCurrSY));
+        const picked: string[] = [];
+        for (const node of brainStore.visibleNodes) {
+          const sim = simMap.get(node.id);
+          if (!sim) continue;
+          if (sim.x >= w1.x && sim.x <= w2.x && sim.y >= w1.y && sim.y <= w2.y) {
+            picked.push(node.id);
+          }
+        }
+        if (picked.length > 0) {
+          if (event.ctrlKey || event.metaKey) {
+            brainStore.setSelectedNodeIds([...brainStore.selectedNodeIds, ...picked]);
+          } else {
+            brainStore.setSelectedNodeIds(picked);
+          }
+        }
+      } else {
+        brainStore.clearMultiSelection();
+      }
       if (canvasEl?.hasPointerCapture(event.pointerId)) {
         canvasEl.releasePointerCapture(event.pointerId);
       }
@@ -889,11 +996,13 @@
 
   $effect(() => {
     void brainStore.selectedNodeId;
+    void brainStore.selectedNodeIds.length;
     void brainStore.canvasSearch;
     void brainStore.highlightedNodeIds.length;
     void brainStore.highlightedEdgeKeys.length;
     void brainStore.pulses.length;
     void brainStore.linkingFromNodeId;
+    confirmBulkDelete = false;
     scheduleDraw();
   });
 
@@ -963,25 +1072,44 @@
   ></canvas>
 
   <!-- Top-left Layer Filters + Live Node Highlight Search + Layer Legend -->
-  <div class="pointer-events-none absolute left-4 top-3 z-10 flex flex-col items-start gap-2">
+  <div class="pointer-events-none absolute left-4 top-3 z-10 flex max-w-[calc(100%-18rem)] flex-col items-start gap-2">
     <div
-      class="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-slate-800/90 bg-[#0c101a]/88 p-1.5 backdrop-blur-md"
+      class="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800/90 bg-[#0c101a]/88 p-1.5 backdrop-blur-md"
     >
-      <div class="flex items-center gap-1">
+      <div class="flex flex-wrap items-center gap-1">
         {#each LAYER_FILTERS as filter}
           <button
             type="button"
             onclick={() => brainStore.setLayerFilter(filter.id)}
             class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.layerFilter === filter.id
-              ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
+              ? filter.id === 'conflicts'
+                ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/45'
+                : filter.id === 'at_risk'
+                  ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/45'
+                  : 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
               : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
           >
             {filter.label}
-            <span class="ml-0.5 font-mono text-[10px] opacity-70">
+            <span class="ml-0.5 font-mono text-[10px] opacity-75">
               {brainStore.layerCounts[filter.id]}
             </span>
           </button>
         {/each}
+        {#if brainStore.layerCounts.stale > 0 || brainStore.layerFilter === 'stale'}
+          <button
+            type="button"
+            onclick={() => brainStore.setLayerFilter('stale')}
+            class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.layerFilter === 'stale'
+              ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/45'
+              : 'text-amber-300/85 hover:bg-slate-800/80 hover:text-amber-200'}"
+            title="Узлы, привязанные к изменённым файлам проекта"
+          >
+            Файлы
+            <span class="ml-0.5 font-mono text-[10px] opacity-80">
+              {brainStore.layerCounts.stale}
+            </span>
+          </button>
+        {/if}
       </div>
 
       <div class="h-4 w-px bg-slate-800"></div>
@@ -992,7 +1120,7 @@
           value={brainStore.canvasSearch}
           oninput={(e) => brainStore.setCanvasSearch(e.currentTarget.value)}
           placeholder="Фильтр / подсветка..."
-          class="w-36 bg-transparent text-[11px] text-slate-100 placeholder:text-slate-500 outline-none"
+          class="w-32 bg-transparent text-[11px] text-slate-100 placeholder:text-slate-500 outline-none"
         />
         {#if brainStore.canvasSearch.trim().length > 0}
           <span class="font-mono text-[10px] text-amber-300">
@@ -1008,6 +1136,19 @@
           </button>
         {/if}
       </div>
+
+      <div class="h-4 w-px bg-slate-800"></div>
+
+      <button
+        type="button"
+        onclick={() => brainStore.setMultiSelectMode(!brainStore.multiSelectMode)}
+        class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.multiSelectMode
+          ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+          : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
+        title="Мультивыбор: клик или рамка (Shift+перетаскивание работает всегда)"
+      >
+        Выбор ({brainStore.selectedNodeIds.length})
+      </button>
     </div>
 
     <!-- Compact Legend (kept clear of bottom ThoughtBar) -->
@@ -1016,22 +1157,112 @@
     >
       <span class="flex items-center gap-1.5">
         <span class="h-2.5 w-2.5 rounded-full bg-cyan-400"></span>
-        core
+        Ядро
       </span>
       <span class="flex items-center gap-1.5">
         <span class="h-2.5 w-2.5 rounded-full bg-indigo-500"></span>
-        semantic
+        Семантика
       </span>
       <span class="flex items-center gap-1.5">
         <span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span>
-        episodic
+        Эпизоды
       </span>
       <span class="flex items-center gap-1.5">
         <span class="h-2.5 w-2.5 rounded-full bg-slate-500"></span>
-        archive
+        Архив
       </span>
+      <span class="text-[10px] text-slate-500">· Shift+рамка: мультивыбор</span>
     </div>
   </div>
+
+  <!-- Bulk Actions Bar when multiple nodes are selected (or multi-select mode active) -->
+  {#if brainStore.selectedNodeIds.length > 1 || (brainStore.multiSelectMode && brainStore.selectedNodeIds.length >= 1)}
+    <div
+      class="absolute left-1/2 top-24 z-20 flex -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-2xl border border-sky-500/45 bg-[#0c101a]/95 px-3 py-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
+    >
+      <span class="rounded-md bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-200">
+        Выбрано: {brainStore.selectedNodeIds.length}
+      </span>
+      <button
+        type="button"
+        onclick={() => brainStore.selectAllVisible()}
+        class="rounded-lg px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+      >
+        Все видимые
+      </button>
+      <div class="h-4 w-px bg-slate-800"></div>
+      <button
+        type="button"
+        onclick={() => void brainStore.bulkUpdateSelected(undefined, true)}
+        class="rounded-lg bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+      >
+        Закрепить
+      </button>
+      <button
+        type="button"
+        onclick={() => void brainStore.bulkUpdateSelected(undefined, false)}
+        class="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+      >
+        Открепить
+      </button>
+      <button
+        type="button"
+        onclick={() => void brainStore.bulkReinforceSelected()}
+        class="rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+      >
+        Подкрепить
+      </button>
+      <div class="flex items-center gap-1">
+        <select
+          bind:value={bulkTargetType}
+          class="rounded-lg border border-slate-700 bg-[#06080d] px-2 py-1 text-[11px] text-slate-200 outline-none"
+        >
+          <option value="core">{LAYER_LABELS.core}</option>
+          <option value="semantic">{LAYER_LABELS.semantic}</option>
+          <option value="episodic">{LAYER_LABELS.episodic}</option>
+          <option value="archive">{LAYER_LABELS.archive}</option>
+        </select>
+        <button
+          type="button"
+          onclick={() => void brainStore.bulkUpdateSelected(bulkTargetType, undefined)}
+          class="rounded-lg bg-indigo-500/20 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/30"
+        >
+          В слой
+        </button>
+      </div>
+      {#if !confirmBulkDelete}
+        <button
+          type="button"
+          onclick={() => (confirmBulkDelete = true)}
+          class="rounded-lg bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+        >
+          Удалить
+        </button>
+      {:else}
+        <button
+          type="button"
+          onclick={() => {
+            confirmBulkDelete = false;
+            void brainStore.bulkDeleteSelected();
+          }}
+          class="rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-400"
+        >
+          Точно удалить ({brainStore.selectedNodeIds.length})?
+        </button>
+      {/if}
+      <button
+        type="button"
+        onclick={() => {
+          confirmBulkDelete = false;
+          brainStore.clearMultiSelection();
+        }}
+        class="rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+        title="Снять выделение"
+      >
+        ×
+      </button>
+    </div>
+  {/if}
 
   {#if brainStore.linkingFromNodeId}
     <div
@@ -1061,10 +1292,10 @@
       >
         {#if brainStore.nodes.length > 0}
           <p class="text-sm font-semibold text-slate-100">
-            В слое «{brainStore.layerFilter}» пока нет нейронов
+            В этом фильтре пока нет нейронов
           </p>
           <p class="text-xs text-slate-400">
-            Всего в активном мозге {brainStore.nodes.length} узл. Переключите фильтр на all, чтобы увидеть весь граф.
+            Всего в активном мозге {brainStore.nodes.length} узл. Переключите фильтр на «Все», чтобы увидеть весь граф.
           </p>
           <button
             type="button"
@@ -1110,12 +1341,12 @@
       <div class="flex items-center justify-between border-b border-slate-800/80 px-3 py-2">
         <div class="flex items-center gap-2 min-w-0">
           <span class="text-[10px] font-semibold tracking-wider text-cyan-400 uppercase">
-            Recall trace
+            Трасса Recall
           </span>
           <span
             class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 uppercase"
           >
-            {trace.source}
+            {trace.source === 'mcp' ? 'MCP' : 'UI'}
           </span>
           <span class="font-mono text-[10px] text-emerald-400">
             +{trace.estimatedTokensSaved} ток.
@@ -1196,7 +1427,7 @@
       title={simAwake ? 'Физика графа активна' : 'Физика в спящем режиме (CPU 0%)'}
     >
       <span class="h-1.5 w-1.5 rounded-full {simAwake ? 'bg-cyan-400' : 'bg-slate-600'}"></span>
-      {simAwake ? 'live' : 'idle'}
+      {simAwake ? 'активен' : 'покой'}
     </span>
     <div class="h-3.5 w-px bg-slate-800"></div>
     <button
@@ -1222,7 +1453,7 @@
       class="rounded px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-cyan-200"
       title="Уместить весь граф в экран"
     >
-      Fit
+      Вместить
     </button>
     <button
       type="button"

@@ -37,29 +37,75 @@
         group: 'action',
         title: 'Создать новый нейрон',
         subtitle: 'Открыть форму создания памяти в ThoughtBar',
-        badge: 'Action',
+        badge: 'Создать',
         run: () => {
           brainStore.toggleCommandPalette(false);
           brainStore.requestAddNeuronForm(false);
         },
       },
       {
+        id: 'act-health',
+        group: 'action',
+        title: 'Здоровье мозга и снимки отката (.brain)',
+        subtitle: 'Риск забывания, противоречия, свежесть файлов и восстановление из снимка',
+        badge: 'Здоровье',
+        run: () => {
+          brainStore.toggleCommandPalette(false);
+          brainStore.openHealthModal();
+        },
+      },
+      {
+        id: 'act-scan-project',
+        group: 'action',
+        title: 'Сканировать структуру проекта (Паспорт)',
+        subtitle: 'Создать/обновить паспорт проекта и модули с привязкой к файлам',
+        badge: 'Сканер',
+        run: async () => {
+          brainStore.toggleCommandPalette(false);
+          await brainStore.scanProjectStructure();
+        },
+      },
+      {
+        id: 'act-create-snapshot',
+        group: 'action',
+        title: 'Создать снимок активного .brain',
+        subtitle: 'Сохранить точку восстановления перед изменениями',
+        badge: 'Снимок',
+        run: async () => {
+          brainStore.toggleCommandPalette(false);
+          await brainStore.createSnapshot('manual');
+        },
+      },
+      {
         id: 'act-sleep',
         group: 'action',
         title: 'Запустить «Фазу сна»',
-        subtitle: 'Дедупликация, перенос синапсов и архивация слабых узлов',
-        badge: 'Sleep',
+        subtitle: 'Авто-снимок, дедупликация, перенос синапсов и архивация слабых узлов',
+        badge: 'Сон',
         run: async () => {
           brainStore.toggleCommandPalette(false);
           await brainStore.runSleepPhase();
         },
       },
       {
+        id: 'act-multiselect',
+        group: 'action',
+        title: brainStore.multiSelectMode
+          ? 'Выключить режим мультивыбора'
+          : 'Включить режим мультивыбора узлов',
+        subtitle: 'Выбор нескольких нейронов кликом или рамкой для массовых действий',
+        badge: 'Выбор',
+        run: () => {
+          brainStore.toggleCommandPalette(false);
+          brainStore.setMultiSelectMode(!brainStore.multiSelectMode);
+        },
+      },
+      {
         id: 'act-reset-cam',
         group: 'action',
         title: 'Сбросить камеру графа',
-        subtitle: 'Центрировать граф и сбросить zoom на 100%',
-        badge: 'Canvas',
+        subtitle: 'Центрировать граф и сбросить масштаб на 100%',
+        badge: 'Граф',
         run: () => {
           brainStore.toggleCommandPalette(false);
           brainStore.requestCameraReset();
@@ -68,9 +114,9 @@
       {
         id: 'act-cartridges',
         group: 'action',
-        title: 'Картриджи .brain и импорт из Obsidian (.md)',
-        subtitle: 'Создать, переключить или импортировать папку Markdown',
-        badge: 'Brain',
+        title: 'Картриджи .brain, шаблоны и импорт Obsidian',
+        subtitle: 'Создать по шаблону, переключить или импортировать папку Markdown',
+        badge: 'Базы',
         run: () => {
           brainStore.toggleCommandPalette(false);
           brainStore.openCartridgesModal();
@@ -92,7 +138,7 @@
         group: 'action',
         title: 'Гид для новичков',
         subtitle: 'Интерактивное знакомство с графом, Recall, MCP и картриджами',
-        badge: 'Guide',
+        badge: 'Гид',
         run: () => {
           brainStore.toggleCommandPalette(false);
           brainStore.openOnboarding();
@@ -121,7 +167,7 @@
               : c.projectPath
                 ? `Проект: ${c.projectPath}`
                 : `${c.nodeCount} узл.`,
-            badge: c.isActive ? 'Active' : '.brain',
+            badge: c.isActive ? 'Активен' : '.brain',
             run: async () => {
               brainStore.toggleCommandPalette(false);
               if (!c.isActive && c.exists) {

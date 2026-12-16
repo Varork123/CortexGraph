@@ -42,10 +42,10 @@
   ];
 
   const LAYER_PREVIEW: Array<{ id: LayerFilter; label: string; colorClass: string; desc: string }> = [
-    { id: 'all', label: 'all', colorClass: 'bg-slate-400', desc: 'Весь граф целиком' },
-    { id: 'core', label: 'core', colorClass: 'bg-cyan-400', desc: 'Закреплённые правила (не забываются)' },
-    { id: 'semantic', label: 'semantic', colorClass: 'bg-indigo-500', desc: 'Архитектура, конфиги и факты' },
-    { id: 'episodic', label: 'episodic', colorClass: 'bg-emerald-500', desc: 'Багфиксы и события сессий' },
+    { id: 'all', label: 'Все', colorClass: 'bg-slate-400', desc: 'Весь граф целиком' },
+    { id: 'core', label: 'Ядро', colorClass: 'bg-cyan-400', desc: 'Закреплённые правила (не забываются)' },
+    { id: 'semantic', label: 'Семантика', colorClass: 'bg-indigo-500', desc: 'Архитектура, конфиги и факты' },
+    { id: 'episodic', label: 'Эпизоды', colorClass: 'bg-emerald-500', desc: 'Багфиксы и события сессий' },
   ];
 
   const SAMPLE_QUERIES = ['sqlite', 'mcp', 'забывания'];
@@ -176,14 +176,14 @@
 
           <p class="text-[11px] text-slate-400">
             Совет: колесо мыши приближает граф, перетаскивание фона двигает камеру, а кнопка
-            <span class="text-slate-200">Fit</span> умещает все узлы в экран.
+            <span class="text-slate-200">Вместить</span> умещает все узлы в экран.
           </p>
         {:else if stepIndex === 1}
           <p>
             Поле ввода внизу экрана и кнопка <strong class="text-cyan-300">Recall</strong> запускают
             гибридный поиск: векторное сходство + полнотекстовый <code class="rounded bg-slate-800 px-1 font-mono text-[11px]">FTS5</code> +
             1–2 шага по синапсам. Найденные узлы и рёбра подсвечиваются на графе, а в углу появляется
-            отладчик <span class="text-cyan-300">Recall trace</span>.
+            отладчик <span class="text-cyan-300">Трасса Recall</span>.
           </p>
 
           <div class="rounded-xl border border-slate-800 bg-[#06080d]/85 p-3 space-y-2">

@@ -8,20 +8,39 @@
 
   let { open, onclose }: Props = $props();
   let newName = $state('');
-  let seedOnCreate = $state(true);
+  let selectedTemplate = $state('blank');
   let busy = $state(false);
   let confirmReset = $state<'none' | 'blank' | 'starter'>('none');
   let errorMsg = $state('');
-  let obsidianReportMsg = $state('');
+  let actionReportMsg = $state('');
+
+  const templates = $derived(brainStore.cartridgeTemplates);
 
   async function handleImportObsidian(): Promise<void> {
     busy = true;
     errorMsg = '';
-    obsidianReportMsg = '';
+    actionReportMsg = '';
     try {
       const report = await brainStore.importObsidianVault();
       if (report) {
-        obsidianReportMsg = `Импортировано ${report.importedNodes} заметок, создано ${report.createdLinks} связей (пропущено дублей: ${report.skippedNodes}, всего .md: ${report.totalFiles}, ${report.durationMs} мс)`;
+        actionReportMsg = `Импортировано ${report.importedNodes} заметок, создано ${report.createdLinks} связей (пропущено дублей: ${report.skippedNodes}, всего .md: ${report.totalFiles}, ${report.durationMs} мс)`;
+      }
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleScanProject(): Promise<void> {
+    busy = true;
+    errorMsg = '';
+    actionReportMsg = '';
+    try {
+      const report = await brainStore.scanProjectStructure();
+      if (report) {
+        const touched = report.committedNodeIds.length + report.updatedNodeIds.length;
+        actionReportMsg = `Паспорт проекта «${report.projectName}» записан (файлов: ${report.totalFilesScanned}, создано/обновлено узлов: ${touched})`;
       }
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
@@ -64,16 +83,19 @@
   $effect(() => {
     if (open) {
       errorMsg = '';
-      obsidianReportMsg = '';
+      actionReportMsg = '';
       confirmReset = 'none';
-      void brainStore.refreshCartridges();
+      void Promise.all([
+        brainStore.refreshCartridges(),
+        brainStore.refreshCartridgeTemplates(),
+      ]);
     }
   });
 
   function formatBytes(bytes: number): string {
-    if (bytes <= 0) return '0 KB';
-    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes <= 0) return '0 КБ';
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
   }
 
   async function handleCreate(event: SubmitEvent): Promise<void> {
@@ -81,10 +103,15 @@
     if (!newName.trim()) return;
     busy = true;
     errorMsg = '';
+    actionReportMsg = '';
     try {
-      await brainStore.createCartridge(newName.trim(), seedOnCreate);
+      await brainStore.createCartridge(
+        newName.trim(),
+        selectedTemplate === 'demo',
+        selectedTemplate
+      );
       newName = '';
-      seedOnCreate = true;
+      selectedTemplate = 'blank';
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
@@ -126,13 +153,13 @@
     aria-label="Управление картриджами .brain"
   >
     <div
-      class="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-[#0c101a] text-slate-100 shadow-2xl"
+      class="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-[#0c101a] text-slate-100 shadow-2xl"
     >
       <div class="flex items-center justify-between border-b border-slate-800 px-5 py-4">
         <div>
           <h2 class="text-sm font-semibold text-slate-100">Картриджи и профили (.brain)</h2>
           <p class="mt-0.5 text-xs text-slate-400">
-            Переключение между изолированными базами проектов/агентов, экспорт и сброс
+            Изолированные базы знаний по проектам, шаблоны сценариев, авто-сканер кода и экспорт
           </p>
         </div>
         <button
@@ -151,35 +178,51 @@
           </p>
         {/if}
 
-        {#if obsidianReportMsg}
+        {#if actionReportMsg}
           <p class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
-            {obsidianReportMsg}
+            {actionReportMsg}
           </p>
         {/if}
 
-        <!-- Create New Cartridge -->
+        <!-- Create New Cartridge with Scenario Templates -->
         <form
           onsubmit={handleCreate}
-          class="rounded-xl border border-slate-800 bg-[#06080d] p-3.5 space-y-2.5"
+          class="space-y-3 rounded-xl border border-slate-800 bg-[#06080d] p-3.5"
         >
-          <p class="text-[11px] font-semibold tracking-wider text-cyan-400 uppercase">
-            Новый картридж проекта / агента
-          </p>
-          <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center justify-between gap-2">
+            <p class="text-[11px] font-semibold tracking-wider text-cyan-400 uppercase">
+              Новый картридж по шаблону
+            </p>
+            <span class="text-[10px] text-slate-400">Выберите стартовый сценарий</span>
+          </div>
+
+          <div class="grid gap-1.5 sm:grid-cols-2">
+            {#each templates as tpl}
+              <button
+                type="button"
+                onclick={() => (selectedTemplate = tpl.id)}
+                class="flex flex-col rounded-lg border p-2 text-left transition {selectedTemplate === tpl.id
+                  ? 'border-cyan-400/60 bg-cyan-500/10'
+                  : 'border-slate-800/90 bg-[#0c101a]/70 hover:border-slate-700'}"
+              >
+                <div class="flex w-full items-center justify-between gap-2">
+                  <span class="text-[11px] font-semibold text-slate-100">{tpl.title}</span>
+                  <span class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                    {tpl.badge}
+                  </span>
+                </div>
+                <p class="mt-0.5 text-[10px] leading-snug text-slate-400">{tpl.description}</p>
+              </button>
+            {/each}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 pt-0.5">
             <input
               type="text"
               bind:value={newName}
-              placeholder="Имя профиля (напр. rust-backend или cursor-ops)..."
+              placeholder="Имя профиля (напр. my-saas-api или roblox-tycoon)..."
               class="min-w-0 flex-1 rounded-lg border border-slate-700/80 bg-[#0c101a] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
             />
-            <label class="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
-              <input
-                type="checkbox"
-                bind:checked={seedOnCreate}
-                class="h-3.5 w-3.5 accent-cyan-400"
-              />
-              Стартовые узлы
-            </label>
             <button
               type="submit"
               disabled={busy || !newName.trim()}
@@ -192,9 +235,18 @@
 
         <!-- Recent / Saved Cartridges -->
         <div class="space-y-2">
-          <div class="flex items-center justify-between">
-            <p class="text-xs font-medium text-slate-300">Недавние и сохранённые профили</p>
-            <div class="flex flex-wrap items-center gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p class="text-xs font-medium text-slate-300">Сохранённые профили</p>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busy || brainStore.isScanningProject}
+                onclick={handleScanProject}
+                class="rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-40"
+                title="Просканировать структуру проекта и записать паспорт в активный .brain"
+              >
+                {brainStore.isScanningProject ? 'Сканирование...' : 'Скан проекта'}
+              </button>
               <button
                 type="button"
                 disabled={busy}
@@ -216,7 +268,7 @@
                 onclick={() => brainStore.exportCartridge()}
                 class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
               >
-                Экспорт VACUUM INTO...
+                Экспорт (.brain)
               </button>
             </div>
           </div>
@@ -243,7 +295,7 @@
                       {/if}
                       {#if item.isDefault}
                         <span class="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400">
-                          default
+                          Базовый
                         </span>
                       {/if}
                     </div>
@@ -328,7 +380,7 @@
                   onclick={() => (confirmReset = 'starter')}
                   class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
                 >
-                  Сбросить к стартовому
+                  Сбросить к демо
                 </button>
               </div>
             {:else}

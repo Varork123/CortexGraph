@@ -6,17 +6,20 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::brain::scanner::scan_project_structure;
 use crate::brain::sleep;
 use crate::db::cartridges::{
-    build_registry_summary, cartridges_folder_path, load_registry, paths_equal_path,
-    record_recent_path, sanitize_cartridge_slug, save_registry, set_project_binding,
+    build_registry_summary, cartridges_folder_path, get_project_binding, load_registry,
+    paths_equal_path, record_recent_path, sanitize_cartridge_slug, save_registry,
+    set_project_binding,
 };
 use crate::db::queries::{
-    commit_node, delete_edges_between, delete_node_checked, hybrid_recall, load_graph_snapshot,
-    load_node_by_id, load_node_revisions, load_recent_revisions, reinforce_nodes,
-    update_node_with_revision, CommitNodeInput, ContradictionFlag, EdgeRelation, LinkedNodeSummary,
-    NodeType, RecallResult, UpdateNodeInput,
+    check_stale_files, commit_node, delete_edges_between, delete_node_checked,
+    hybrid_recall_with_options, load_graph_snapshot, load_node_by_id, load_node_revisions,
+    load_recent_revisions, reinforce_nodes, update_node_with_revision, CommitNodeInput,
+    ContradictionFlag, EdgeRelation, LinkedNodeSummary, NodeType, RecallResult, UpdateNodeInput,
 };
+use crate::db::templates::{apply_cartridge_template, CartridgeTemplateId};
 use crate::db::BrainDatabase;
 
 #[derive(Clone)]
@@ -187,6 +190,10 @@ pub fn handle_jsonrpc_with_context(
                                 "maximum": 1.0,
                                 "default": 0.1,
                                 "description": "Minimum Ebbinghaus retention threshold (0.0-1.0). Lower to include older or archived memories."
+                            },
+                            "focus": {
+                                "type": "string",
+                                "description": "Optional working focus or comma-separated task tags (e.g. 'auth,db' or 'billing') to boost matching neurons."
                             }
                         },
                         "required": ["query"]
@@ -225,6 +232,20 @@ pub fn handle_jsonrpc_with_context(
                                 "type": "string",
                                 "enum": ["relates_to", "part_of", "depends_on", "fixes", "derived_from", "contradicts"],
                                 "description": "Optional preferred edge relation type when linking."
+                            },
+                            "filePath": {
+                                "type": "string",
+                                "description": "Optional project file path grounded to this neuron (used for staleness detection when the file changes)."
+                            },
+                            "tags": {
+                                "type": "string",
+                                "description": "Optional comma-separated task/domain tags (e.g. 'auth,api,security')."
+                            },
+                            "confidence": {
+                                "type": "number",
+                                "minimum": 0.05,
+                                "maximum": 1.0,
+                                "description": "Optional confidence score (0.05-1.0, default 1.0)."
                             }
                         },
                         "required": ["title", "content"]
@@ -328,6 +349,14 @@ pub fn handle_jsonrpc_with_context(
                             "reason": {
                                 "type": "string",
                                 "description": "Optional explanation stored in `node_revisions`."
+                            },
+                            "filePath": {
+                                "type": "string",
+                                "description": "Optional replacement bound project file path."
+                            },
+                            "tags": {
+                                "type": "string",
+                                "description": "Optional comma-separated task/domain tags."
                             }
                         },
                         "required": ["nodeId"]
@@ -384,9 +413,52 @@ pub fn handle_jsonrpc_with_context(
                                 "default": false,
                                 "description": "Whether to seed starter nodes when creating a new cartridge (default false)."
                             },
+                            "template": {
+                                "type": "string",
+                                "enum": ["blank", "demo", "roblox_gamedev", "web_saas", "ai_automation", "personal_knowledge"],
+                                "description": "Optional domain starter template when creating a new cartridge."
+                            },
                             "projectPath": {
                                 "type": "string",
                                 "description": "Optional project folder path to bind to the created or switched cartridge."
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "memory_project_scan",
+                    "description": "Scan a project directory tree (skipping node_modules, target, .git, dist, etc.), analyze manifests/configs (Cargo.toml, package.json, pyproject.toml, .luau/Rojo), languages, entry points, and architectural zones, and upsert a structured Project Passport ('core') + zone neurons ('semantic') grounded to real files.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "projectPath": {
+                                "type": "string",
+                                "description": "Optional path to project root. Defaults to the cartridge's bound projectPath or current working directory."
+                            },
+                            "commitToBrain": {
+                                "type": "boolean",
+                                "default": true,
+                                "description": "Whether to persist the scanned passport and zone neurons into the active .brain (default true)."
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "memory_project_overview",
+                    "description": "Get a compact, token-efficient '30-second project passport': core rules & architecture, active contradictions, stale grounded files warning, and key recent insights. Ideal at the start of an agent session before editing files.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "focus": {
+                                "type": "string",
+                                "description": "Optional working focus or task keywords/tags to prioritize relevant rules."
+                            },
+                            "maxTokens": {
+                                "type": "integer",
+                                "minimum": 150,
+                                "maximum": 3000,
+                                "default": 900,
+                                "description": "Approximate token budget for the compact overview (default 900)."
                             }
                         }
                     }
@@ -431,9 +503,31 @@ fn handle_tools_call(
                 .get("minRetention")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.1);
+            let focus_raw = args.get("focus").and_then(Value::as_str).unwrap_or("");
+            let focus_tags: Vec<String> = focus_raw
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
 
-            let recall: RecallResult =
-                hybrid_recall(db, query, limit, min_retention).map_err(|e| (-32000, e.to_string()))?;
+            let reg = load_registry(&ctx.app_data_dir, &ctx.default_brain_path);
+            let project_root = get_project_binding(&reg, db.path())
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok());
+
+            let recall: RecallResult = hybrid_recall_with_options(
+                db,
+                query,
+                limit,
+                min_retention,
+                if focus_tags.is_empty() {
+                    None
+                } else {
+                    Some(&focus_tags)
+                },
+                project_root.as_deref(),
+            )
+            .map_err(|e| (-32000, e.to_string()))?;
 
             let trace_hits: Vec<TraceHitSummary> = recall
                 .hits
@@ -460,7 +554,7 @@ fn handle_tools_call(
                 .hits
                 .iter()
                 .map(|h| {
-                    json!({
+                    let mut item = json!({
                         "id": h.node.id,
                         "title": h.node.title,
                         "type": h.node.node_type.as_str(),
@@ -468,7 +562,18 @@ fn handle_tools_call(
                         "hop": h.hop,
                         "score": h.score,
                         "content": h.node.content,
-                    })
+                    });
+                    if let Some(fp) = &h.node.file_path {
+                        item["filePath"] = json!(fp);
+                    }
+                    if !h.node.tags.is_empty() {
+                        item["tags"] = json!(h.node.tags);
+                    }
+                    if let Some(stale) = &h.stale_status {
+                        item["potentiallyStale"] = json!(true);
+                        item["staleStatus"] = json!(stale);
+                    }
+                    item
                 })
                 .collect();
 
@@ -509,6 +614,30 @@ fn handle_tools_call(
                 .get("relation")
                 .and_then(Value::as_str)
                 .and_then(|s| EdgeRelation::from_db(s).ok());
+            let file_path = args
+                .get("filePath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let tags = args
+                .get("tags")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let confidence = args.get("confidence").and_then(Value::as_f64);
+
+            let reg = load_registry(&ctx.app_data_dir, &ctx.default_brain_path);
+            let file_hash = file_path.as_deref().and_then(|fp| {
+                let p = PathBuf::from(fp);
+                if p.is_absolute() {
+                    crate::db::queries::compute_file_hash(&p)
+                } else {
+                    get_project_binding(&reg, db.path())
+                        .map(PathBuf::from)
+                        .or_else(|| std::env::current_dir().ok())
+                        .and_then(|root| crate::db::queries::compute_file_hash(&root.join(p)))
+                }
+            });
 
             let result = commit_node(
                 db,
@@ -519,6 +648,11 @@ fn handle_tools_call(
                     pinned,
                     link_to_id,
                     relation,
+                    file_path,
+                    file_hash,
+                    source_kind: Some("mcp".to_string()),
+                    confidence,
+                    tags,
                 },
             )
             .map_err(|e| (-32000, e.to_string()))?;
@@ -798,12 +932,26 @@ fn handle_tools_call(
                 None => None,
             };
             let pinned = args.get("pinned").and_then(Value::as_bool);
+            let file_path = args
+                .get("filePath")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let tags = args
+                .get("tags")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             let reason = args.get("reason").and_then(Value::as_str);
 
-            if title.is_none() && content.is_none() && node_type.is_none() && pinned.is_none() {
+            if title.is_none()
+                && content.is_none()
+                && node_type.is_none()
+                && pinned.is_none()
+                && file_path.is_none()
+                && tags.is_none()
+            {
                 return Err((
                     -32602,
-                    "memory_update requires at least one of 'title', 'content', 'nodeType', or 'pinned'".to_string(),
+                    "memory_update requires at least one of 'title', 'content', 'nodeType', 'pinned', 'filePath', or 'tags'".to_string(),
                 ));
             }
 
@@ -815,6 +963,9 @@ fn handle_tools_call(
                     content,
                     node_type,
                     pinned,
+                    file_path,
+                    tags,
+                    ..Default::default()
                 },
                 reason,
             )
@@ -929,6 +1080,8 @@ fn handle_tools_call(
             ))
         }
         "memory_cartridge" => handle_memory_cartridge(ctx, emitter, &args),
+        "memory_project_scan" => handle_memory_project_scan(ctx, emitter, &args),
+        "memory_project_overview" => handle_memory_project_overview(ctx, &args),
         other => Err((-32602, format!("Unknown tool: {other}"))),
     }
 }
@@ -982,6 +1135,14 @@ fn handle_memory_cartridge(
                 .get("seedStarter")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let template_arg = args.get("template").and_then(Value::as_str);
+            let template_id = if template_arg.is_some() {
+                CartridgeTemplateId::from_str_opt(template_arg)
+            } else if seed_starter {
+                CartridgeTemplateId::Demo
+            } else {
+                CartridgeTemplateId::Blank
+            };
 
             let slug = sanitize_cartridge_slug(raw_name);
             let target_dir = cartridges_folder_path(&ctx.app_data_dir);
@@ -992,8 +1153,12 @@ fn handle_memory_cartridge(
                 suffix += 1;
             }
 
-            let created = BrainDatabase::create_cartridge(&candidate, seed_starter)
+            let created = BrainDatabase::create_cartridge(&candidate, false)
                 .map_err(|e| (-32000, e.to_string()))?;
+            if template_id != CartridgeTemplateId::Blank {
+                apply_cartridge_template(&created, template_id)
+                    .map_err(|e| (-32000, e.to_string()))?;
+            }
             {
                 let mut guard = ctx
                     .db
@@ -1127,6 +1292,206 @@ fn handle_memory_cartridge(
         }
         other => Err((-32602, format!("unsupported memory_cartridge action: {other}"))),
     }
+}
+
+fn handle_memory_project_scan(
+    ctx: &McpServerContext,
+    emitter: &dyn PulseEmitter,
+    args: &Value,
+) -> Result<Value, (i64, String)> {
+    let db = ctx.current_db()?;
+    let reg = load_registry(&ctx.app_data_dir, &ctx.default_brain_path);
+    let explicit_path = args
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let root_dir = explicit_path
+        .or_else(|| get_project_binding(&reg, db.path()).map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or((-32000, "cannot determine projectPath to scan".to_string()))?;
+
+    let commit_to_brain = args
+        .get("commitToBrain")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let report = scan_project_structure(&db, &root_dir, commit_to_brain)
+        .map_err(|e| (-32000, e.to_string()))?;
+
+    if commit_to_brain && (!report.committed_node_ids.is_empty() || !report.updated_node_ids.is_empty()) {
+        let mut all_ids = report.committed_node_ids.clone();
+        all_ids.extend(report.updated_node_ids.clone());
+        emitter.emit_synapse_pulse(&SynapsePulseEvent {
+            query: format!("project_scan:{}", report.project_name),
+            matched_node_ids: all_ids,
+            activated_edge_keys: Vec::new(),
+            estimated_tokens_saved: 0,
+            hits: Vec::new(),
+            source: "mcp".to_string(),
+        });
+    }
+
+    let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+    Ok(json!({
+        "content": [{ "type": "text", "text": text }]
+    }))
+}
+
+fn handle_memory_project_overview(
+    ctx: &McpServerContext,
+    args: &Value,
+) -> Result<Value, (i64, String)> {
+    let db = ctx.current_db()?;
+    let snapshot = load_graph_snapshot(&db).map_err(|e| (-32000, e.to_string()))?;
+    let reg = load_registry(&ctx.app_data_dir, &ctx.default_brain_path);
+    let project_path = get_project_binding(&reg, db.path());
+    let project_root = project_path.as_deref().map(PathBuf::from);
+
+    let focus_raw = args
+        .get("focus")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let max_tokens = args
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(900)
+        .clamp(150, 3000);
+
+    let focus_terms: Vec<String> = focus_raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|s| s.trim().trim_start_matches('#').to_string())
+        .filter(|s| s.chars().count() >= 2)
+        .collect();
+
+    let node_map: std::collections::HashMap<&str, &crate::db::queries::MemoryNodeRecord> =
+        snapshot.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    let mut core_count = 0_usize;
+    let mut semantic_count = 0_usize;
+    let mut episodic_count = 0_usize;
+    let mut archive_count = 0_usize;
+    for n in &snapshot.nodes {
+        match n.node_type {
+            NodeType::Core => core_count += 1,
+            NodeType::Semantic => semantic_count += 1,
+            NodeType::Episodic => episodic_count += 1,
+            NodeType::Archive => archive_count += 1,
+        }
+    }
+
+    let contradictions: Vec<Value> = snapshot
+        .edges
+        .iter()
+        .filter(|e| e.relation == EdgeRelation::Contradicts)
+        .take(6)
+        .map(|e| {
+            let src_title = node_map
+                .get(e.source_id.as_str())
+                .map(|n| n.title.as_str())
+                .unwrap_or(e.source_id.as_str());
+            let dst_title = node_map
+                .get(e.target_id.as_str())
+                .map(|n| n.title.as_str())
+                .unwrap_or(e.target_id.as_str());
+            json!({
+                "newerId": e.source_id,
+                "newerTitle": src_title,
+                "olderId": e.target_id,
+                "olderTitle": dst_title
+            })
+        })
+        .collect();
+
+    let stale_files = check_stale_files(&db, project_root.as_deref()).unwrap_or_default();
+
+    let mut ranked_nodes: Vec<(&crate::db::queries::MemoryNodeRecord, i64)> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.node_type != NodeType::Archive)
+        .map(|n| {
+            let mut priority: i64 = match n.node_type {
+                NodeType::Core => 100,
+                NodeType::Semantic => 50,
+                NodeType::Episodic => 20,
+                NodeType::Archive => 0,
+            };
+            if n.pinned {
+                priority += 40;
+            }
+            if n.title.starts_with("Паспорт проекта:") {
+                priority += 60;
+            }
+            if !focus_terms.is_empty() {
+                let hay = format!("{} {} {}", n.title, n.tags, n.content).to_lowercase();
+                let hits = focus_terms.iter().filter(|t| hay.contains(t.as_str())).count() as i64;
+                priority += hits * 45;
+            }
+            (n, priority)
+        })
+        .collect();
+
+    ranked_nodes.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+    });
+
+    let mut used_tokens = 120_u64;
+    let mut key_rules: Vec<Value> = Vec::new();
+    for (node, _) in ranked_nodes {
+        let excerpt: String = node
+            .content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" | ")
+            .chars()
+            .take(240)
+            .collect();
+        let entry_tokens = crate::db::queries::estimate_tokens(&format!("{} {}", node.title, excerpt));
+        if used_tokens + entry_tokens > max_tokens && !key_rules.is_empty() {
+            break;
+        }
+        used_tokens += entry_tokens;
+        let mut obj = json!({
+            "id": node.id,
+            "title": node.title,
+            "type": node.node_type.as_str(),
+            "pinned": node.pinned,
+            "summary": excerpt
+        });
+        if let Some(fp) = &node.file_path {
+            obj["filePath"] = json!(fp);
+        }
+        key_rules.push(obj);
+    }
+
+    let text = serde_json::to_string_pretty(&json!({
+        "activeBrainName": snapshot.active_brain_name,
+        "projectPath": project_path,
+        "counts": {
+            "core": core_count,
+            "semantic": semantic_count,
+            "episodic": episodic_count,
+            "archive": archive_count,
+            "edges": snapshot.edges.len()
+        },
+        "tokensSavedTotal": snapshot.tokens_saved,
+        "activeContradictions": contradictions,
+        "staleFilesWarning": stale_files,
+        "keyContext": key_rules,
+        "overviewTokenEstimate": used_tokens
+    }))
+    .unwrap_or_default();
+
+    Ok(json!({
+        "content": [{ "type": "text", "text": text }]
+    }))
 }
 
 fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {

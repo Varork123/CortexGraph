@@ -232,16 +232,50 @@ pub fn is_stopword(lower: &str) -> bool {
 }
 
 const CONCEPT_ANCHORS: &[(&[&str], &str)] = &[
-    (&["ui", "hud", "gui", "интерфейс", "меню", "экран"], "c:ui"),
-    (&["modal", "dialog", "popup", "модальн", "окн", "окон"], "c:modal"),
+    // UI, Frontend & Canvas
+    (&["ui", "hud", "gui", "frontend", "view", "интерфейс", "меню", "экран", "фронт"], "c:ui"),
+    (&["modal", "dialog", "popup", "drawer", "модальн", "диалог", "окн", "окон"], "c:modal"),
+    (&["canvas", "graph", "render", "zoom", "pan", "physics", "канвас", "граф", "рендер", "отрисов"], "c:canvas"),
+    (&["filter", "search", "query", "recall", "lookup", "фильтр", "поиск", "запрос"], "c:search"),
+    (&["svelte", "react", "vue", "tailwind", "css", "theme", "style", "компонент", "стил", "тем"], "c:frontend"),
+    (&["button", "form", "input", "click", "select", "кнопк", "форм", "ввод", "выдел"], "c:controls"),
+    // Code, Architecture & Patterns
+    (&["architect", "design", "pattern", "structure", "module", "layer", "архитектур", "паттерн", "структур", "модул", "сло"], "c:architecture"),
     (&["local", "локальн", "переменн", "register", "регистр"], "c:localvar"),
-    (&["script", "luau", "lua", "скрипт", "код"], "c:script"),
-    (&["limit", "cap", "max", "огранич", "лимит", "порог", "потолок"], "c:limit"),
-    (&["monetiz", "robux", "donat", "gamepass", "монетиз", "донат"], "c:monetize"),
+    (&["script", "luau", "lua", "rust", "typescript", "python", "скрипт", "код"], "c:script"),
+    (&["config", "settings", "manifest", "env", "toml", "json", "конфиг", "настройк", "манифест"], "c:config"),
+    (&["limit", "cap", "max", "quota", "threshold", "огранич", "лимит", "порог", "потолок", "квот"], "c:limit"),
+    (&["async", "await", "thread", "worker", "queue", "channel", "асинх", "поток", "воркер", "очеред"], "c:concurrency"),
+    (&["build", "compile", "bundle", "release", "ci", "deploy", "сборк", "компил", "релиз", "депло"], "c:build"),
+    (&["scan", "scanner", "passport", "overview", "index", "скан", "паспорт", "обзор", "структур"], "c:scan"),
+    // Databases & Storage
+    (&["datastore", "database", "sqlite", "postgres", "mysql", "sql", "fts", "vec", "баз", "субд", "сохран", "профил"], "c:database"),
+    (&["migrat", "schema", "table", "column", "alter", "ddl", "миграц", "схем", "таблиц", "колонк"], "c:schema"),
+    (&["snapshot", "backup", "restore", "rollback", "vacuum", "undo", "снапшот", "снимок", "бэкап", "откат", "восстанов"], "c:snapshot"),
+    (&["transaction", "wal", "lock", "busy", "mutex", "транзакц", "блокиров", "конкурент"], "c:tx"),
+    // Networking, APIs & IPC
+    (&["server", "backend", "daemon", "сервер", "бэкенд"], "c:server"),
+    (&["client", "browser", "webview", "клиент", "браузер"], "c:client"),
+    (&["remote", "network", "rpc", "jsonrpc", "http", "rest", "graphql", "grpc", "websocket", "сеть", "сетев", "апи", "запрос"], "c:network"),
+    (&["ipc", "pipe", "socket", "mcp", "stdio", "bridge", "канал", "пайп", "сокет", "мост"], "c:ipc"),
+    // Auth, Security & Reliability
+    (&["protect", "guard", "security", "auth", "oauth", "jwt", "session", "rbac", "anti", "защит", "безопас", "авториз", "аутент", "сесс", "накрут", "проверк"], "c:security"),
+    (&["secret", "token", "key", "encrypt", "hash", "csp", "xss", "csrf", "секрет", "токен", "ключ", "шифр", "хэш", "уязвим"], "c:secrets"),
+    (&["fix", "bug", "error", "crash", "panic", "broken", "исправ", "ошибк", "баг", "почин", "краш", "сбо", "паден"], "c:bugfix"),
+    (&["test", "spec", "assert", "mock", "eval", "verify", "check", "тест", "проверк", "валид", "регресс"], "c:testing"),
+    (&["timeout", "cooldown", "delay", "interval", "retry", "backoff", "таймаут", "кулдаун", "задерж", "интервал", "повтор"], "c:timing"),
+    (&["contradict", "conflict", "revision", "supersede", "stale", "outdated", "противореч", "конфликт", "ревиз", "устарел", "свежест"], "c:conflict"),
+    // Performance, Memory & Plasticity
+    (&["cache", "lru", "memory", "ram", "ebbinghaus", "retention", "кэш", "памят", "озу", "удержан", "забыван"], "c:memory"),
+    (&["perf", "latency", "speed", "optimiz", "debounce", "throttle", "batch", "производ", "скорост", "оптимиз", "пакетн"], "c:perf"),
+    (&["sleep", "consolidat", "archive", "prune", "dedup", "сон", "консолид", "архив", "сжат", "дедуп"], "c:sleep"),
+    // Product, Monetization & Templates
+    (&["monetiz", "robux", "donat", "gamepass", "stripe", "billing", "plan", "pro", "team", "монетиз", "донат", "подписк", "тариф"], "c:monetize"),
     (&["shop", "store", "buy", "purchas", "магазин", "лавк", "покуп"], "c:shop"),
-    (&["receipt", "dedup", "processreceipt", "чек", "транзакц"], "c:receipt"),
-    (&["protect", "guard", "security", "auth", "anti", "защит", "безопас", "накрут", "проверк"], "c:security"),
-    (&["teleport", "warp", "portal", "snap", "телепорт", "перенос", "откат", "портал"], "c:teleport"),
+    (&["receipt", "dedup", "processreceipt", "idempoten", "чек", "идемпотент"], "c:receipt"),
+    (&["template", "preset", "cartridge", "obsidian", "markdown", "шаблон", "картридж", "заметк"], "c:template"),
+    // GameDev / Simulation Domain (kept intact for GameDev cartridges)
+    (&["teleport", "warp", "portal", "snap", "телепорт", "перенос", "портал"], "c:teleport"),
     (&["world", "island", "zone", "biome", "мир", "остров", "зон", "локац"], "c:world"),
     (&["player", "character", "hum", "игрок", "персонаж"], "c:player"),
     (&["crystal", "ore", "node", "gem", "shard", "кристалл", "руд", "оскол"], "c:crystal"),
@@ -249,15 +283,8 @@ const CONCEPT_ANCHORS: &[(&[&str], &str)] = &[
     (&["combo", "streak", "mult", "multiplier", "комбо", "сери", "множител"], "c:combo"),
     (&["gold", "golden", "золот"], "c:gold"),
     (&["pet", "pets", "egg", "hatch", "питом", "яйц", "вылуп"], "c:pet"),
-    (&["server", "сервер"], "c:server"),
-    (&["client", "клиент"], "c:client"),
-    (&["remote", "network", "rpc", "event", "сеть", "сетев"], "c:network"),
-    (&["datastore", "database", "sqlite", "postgres", "sql", "баз", "сохран", "профил"], "c:database"),
-    (&["fix", "bug", "error", "crash", "исправ", "ошибк", "баг", "почин", "краш", "сбо"], "c:bugfix"),
-    (&["timeout", "cooldown", "delay", "interval", "таймаут", "кулдаун", "задерж", "интервал"], "c:timing"),
     (&["boss", "raid", "coop", "co-op", "trial", "босс", "рейд", "кооп", "испытан"], "c:boss"),
     (&["dash", "dodge", "iframe", "рывок", "уклон"], "c:dodge"),
-    (&["cache", "lru", "memory", "кэш", "памят"], "c:memory"),
     (&["rebirth", "prestige", "возрожд", "вознесен", "престиж"], "c:rebirth"),
 ];
 

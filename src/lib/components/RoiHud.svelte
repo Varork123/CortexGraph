@@ -1,9 +1,15 @@
 <script lang="ts">
   import { brainStore } from '../stores/brainStore.svelte';
+  import BrainHealthModal from './BrainHealthModal.svelte';
   import CartridgeModal from './CartridgeModal.svelte';
   import McpModal from './McpModal.svelte';
 
   const metrics = $derived(brainStore.metrics);
+  const healthAlerts = $derived(
+    brainStore.layerCounts.conflicts +
+      brainStore.layerCounts.at_risk +
+      brainStore.layerCounts.stale
+  );
 
   async function handleSleep(): Promise<void> {
     await brainStore.runSleepPhase();
@@ -33,7 +39,7 @@
               ? 'bg-emerald-400'
               : 'bg-amber-400'}"
           ></span>
-          {brainStore.isBackendConnected ? 'IPC активен' : 'Offline Preview'}
+          {brainStore.isBackendConnected ? 'IPC активен' : 'Предпросмотр'}
         </span>
         <button
           type="button"
@@ -48,9 +54,9 @@
       <p class="text-[11px] text-slate-400">
         Активных: {metrics.activeNodes} · Архив: {metrics.archivedNodes} · Ср. удержанность:
         {Math.round(metrics.avgRetention * 100)}%
-        {#if brainStore.contradictionNodeIds.length > 0}
+        {#if brainStore.layerCounts.conflicts > 0}
           <span class="ml-2 text-rose-400">
-            · Противоречий: {brainStore.contradictionNodeIds.length}
+            · Конфликтов: {brainStore.layerCounts.conflicts}
           </span>
         {/if}
       </p>
@@ -101,6 +107,25 @@
       <kbd class="rounded border border-slate-700 bg-[#06080d] px-1 py-0.5 font-mono text-[9px] text-cyan-300">
         Ctrl+K
       </kbd>
+    </button>
+
+    <button
+      type="button"
+      onclick={() => brainStore.openHealthModal()}
+      class="flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition {healthAlerts > 0
+        ? 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+        : 'border-slate-700/80 bg-slate-900/90 text-slate-200 hover:border-emerald-500/40 hover:bg-slate-800'}"
+      title="Здоровье мозга: противоречия, риск забывания, свежесть файлов и снимки отката"
+    >
+      <span
+        class="h-2 w-2 rounded-full {healthAlerts > 0 ? 'bg-amber-400' : 'bg-emerald-400'}"
+      ></span>
+      <span>Здоровье</span>
+      {#if healthAlerts > 0}
+        <span class="rounded-full bg-amber-500/25 px-1.5 py-0.2 font-mono text-[10px] text-amber-200">
+          {healthAlerts}
+        </span>
+      {/if}
     </button>
 
     <button
@@ -172,4 +197,8 @@
 <McpModal
   open={brainStore.showMcpModal}
   onclose={() => brainStore.closeMcpModal()}
+/>
+<BrainHealthModal
+  open={brainStore.showHealthModal}
+  onclose={() => brainStore.closeHealthModal()}
 />

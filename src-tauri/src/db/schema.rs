@@ -1,6 +1,6 @@
 /// SQL DDL for `.brain` SQLite storage (`nodes`, `edges`, `meta`, `fts_nodes`, `vec_nodes`).
 pub const SCHEMA_SQL: &str = r#"
-PRAGMA busy_timeout = 5000;
+PRAGMA busy_timeout = 8000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA synchronous = NORMAL;
@@ -17,7 +17,12 @@ CREATE TABLE IF NOT EXISTS nodes (
     token_estimate INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     last_accessed_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    file_path TEXT,
+    file_hash TEXT,
+    source_kind TEXT NOT NULL DEFAULT 'manual',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    tags TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS edges (

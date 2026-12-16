@@ -3,23 +3,105 @@
   import type { EdgeRelation, NodeRevisionRecord, NodeType } from '../types/graph';
   import { renderNoteMarkdown } from '../utils/markdown';
 
-  const NODE_TYPES: NodeType[] = ['core', 'semantic', 'episodic', 'archive'];
-  const RELATIONS: EdgeRelation[] = [
-    'relates_to',
-    'part_of',
-    'depends_on',
-    'fixes',
-    'derived_from',
-    'contradicts',
+  const NODE_TYPES: Array<{ id: NodeType; label: string }> = [
+    { id: 'core', label: 'Ядро (core)' },
+    { id: 'semantic', label: 'Семантика (semantic)' },
+    { id: 'episodic', label: 'Эпизоды (episodic)' },
+    { id: 'archive', label: 'Архив (archive)' },
+  ];
+
+  const LAYER_BADGE: Record<NodeType, string> = {
+    core: 'Ядро',
+    semantic: 'Семантика',
+    episodic: 'Эпизод',
+    archive: 'Архив',
+  };
+
+  const RELATIONS: Array<{ id: EdgeRelation; label: string }> = [
+    { id: 'relates_to', label: 'связан с (relates_to)' },
+    { id: 'part_of', label: 'часть (part_of)' },
+    { id: 'depends_on', label: 'зависит от (depends_on)' },
+    { id: 'fixes', label: 'исправляет (fixes)' },
+    { id: 'derived_from', label: 'выведен из (derived_from)' },
+    { id: 'contradicts', label: 'противоречит (contradicts)' },
   ];
 
   let linkTargetId = $state('');
   let linkRelation = $state<EdgeRelation>('relates_to');
   let revisions = $state<NodeRevisionRecord[]>([]);
   let viewMode = $state<'read' | 'edit'>('read');
+  let confirmDelete = $state(false);
+  let verifyingFile = $state(false);
+
+  // Local buffered editor fields with 380ms debounce so typing doesn't spam SQLite/embeddings
+  let draftNodeId = $state<string | null>(null);
+  let draftTitle = $state('');
+  let draftContent = $state('');
+  let draftFilePath = $state('');
+  let draftTags = $state('');
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   const node = $derived(brainStore.selectedNode);
-  const renderedMarkdown = $derived(node ? renderNoteMarkdown(node.content) : '');
+  const renderedMarkdown = $derived(
+    node ? renderNoteMarkdown(draftNodeId === node.id ? draftContent : node.content) : ''
+  );
+
+  const staleEntry = $derived.by(() => {
+    if (!node || !brainStore.brainHealth) return null;
+    return brainStore.brainHealth.staleFiles.find((f) => f.nodeId === node.id) ?? null;
+  });
+
+  function flushDraftNow(): void {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (!draftNodeId) return;
+    const current = brainStore.nodes.find((n) => n.id === draftNodeId);
+    if (!current) return;
+
+    const patch: {
+      title?: string;
+      content?: string;
+      filePath?: string;
+      tags?: string;
+    } = {};
+    if (draftTitle !== current.title) patch.title = draftTitle;
+    if (draftContent !== current.content) patch.content = draftContent;
+    if (draftFilePath !== (current.filePath ?? '')) patch.filePath = draftFilePath;
+    if (draftTags !== (current.tags ?? '')) patch.tags = draftTags;
+
+    if (Object.keys(patch).length > 0) {
+      void brainStore.updateNode(draftNodeId, patch);
+    }
+  }
+
+  function scheduleDraftSave(): void {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      flushDraftNow();
+    }, 380);
+  }
+
+  $effect(() => {
+    const current = node;
+    const currentId = current?.id ?? null;
+    if (currentId !== draftNodeId) {
+      flushDraftNow();
+      draftNodeId = currentId;
+      draftTitle = current?.title ?? '';
+      draftContent = current?.content ?? '';
+      draftFilePath = current?.filePath ?? '';
+      draftTags = current?.tags ?? '';
+      confirmDelete = false;
+    } else if (current && saveTimer === null) {
+      // Sync external MCP/backend updates if user isn't actively typing
+      draftTitle = current.title;
+      draftContent = current.content;
+      draftFilePath = current.filePath ?? '';
+      draftTags = current.tags ?? '';
+    }
+  });
 
   $effect(() => {
     const currentId = node?.id;
@@ -75,6 +157,15 @@
     linkTargetId = '';
   }
 
+  async function handleVerifyFile(id: string): Promise<void> {
+    verifyingFile = true;
+    try {
+      await brainStore.verifyNodeFile(id);
+    } finally {
+      verifyingFile = false;
+    }
+  }
+
   function handleMarkdownClick(event: MouseEvent): void {
     const targetEl = event.target as HTMLElement | null;
     const wikiBtn = targetEl?.closest<HTMLElement>('[data-wikilink]');
@@ -107,12 +198,15 @@
           <div class="flex rounded-lg border border-slate-800 bg-[#06080d] p-0.5 text-[10px]">
             <button
               type="button"
-              onclick={() => (viewMode = 'read')}
+              onclick={() => {
+                flushDraftNow();
+                viewMode = 'read';
+              }}
               class="rounded-md px-2 py-0.5 font-medium transition {viewMode === 'read'
                 ? 'bg-cyan-500/20 text-cyan-200'
                 : 'text-slate-400 hover:text-slate-200'}"
             >
-              Read
+              Чтение
             </button>
             <button
               type="button"
@@ -121,12 +215,15 @@
                 ? 'bg-cyan-500/20 text-cyan-200'
                 : 'text-slate-400 hover:text-slate-200'}"
             >
-              Edit
+              Правка
             </button>
           </div>
           <button
             type="button"
-            onclick={() => brainStore.selectNode(null)}
+            onclick={() => {
+              flushDraftNow();
+              brainStore.selectNode(null);
+            }}
             class="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
           >
             Закрыть
@@ -142,7 +239,7 @@
           {node.title}
         </h2>
         <span
-          class="shrink-0 rounded-md px-2 py-0.5 font-mono text-[10px] uppercase {node.nodeType === 'core'
+          class="shrink-0 rounded-md px-2 py-0.5 font-mono text-[10px] {node.nodeType === 'core'
             ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
             : node.nodeType === 'semantic'
               ? 'bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/30'
@@ -150,7 +247,7 @@
                 ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
                 : 'bg-slate-800 text-slate-400'}"
         >
-          {node.nodeType}{node.pinned ? ' · pinned' : ''}
+          {LAYER_BADGE[node.nodeType]}{node.pinned ? ' · закреплён' : ''}
         </span>
       </div>
     </div>
@@ -161,23 +258,24 @@
           <span class="text-xs font-medium text-slate-300">Заголовок</span>
           <input
             type="text"
-            value={node.title}
-            oninput={(e) => brainStore.updateNode(node.id, { title: e.currentTarget.value })}
+            bind:value={draftTitle}
+            oninput={scheduleDraftSave}
+            onblur={flushDraftNow}
             class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-3 py-1.5 text-sm text-slate-100 outline-none focus:border-cyan-400"
           />
         </label>
 
         <div class="grid grid-cols-2 gap-3">
           <label class="block space-y-1">
-            <span class="text-xs font-medium text-slate-300">Тип узла</span>
+            <span class="text-xs font-medium text-slate-300">Слой памяти</span>
             <select
               value={node.nodeType}
               onchange={(e) =>
                 brainStore.updateNode(node.id, { nodeType: e.currentTarget.value as NodeType })}
-              class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1.5 text-sm text-slate-100 outline-none focus:border-cyan-400"
+              class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
             >
               {#each NODE_TYPES as typeOption}
-                <option value={typeOption}>{typeOption}</option>
+                <option value={typeOption.id}>{typeOption.label}</option>
               {/each}
             </select>
           </label>
@@ -186,7 +284,7 @@
             <label
               class="flex cursor-pointer items-center justify-between rounded-lg border border-slate-700/80 bg-[#06080d] px-3 py-1.5 text-xs text-slate-200"
             >
-              <span>Pinned</span>
+              <span>Закреплён</span>
               <input
                 type="checkbox"
                 checked={node.pinned}
@@ -196,12 +294,37 @@
             </label>
           </div>
         </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <label class="block space-y-1">
+            <span class="text-[11px] font-medium text-slate-400">Файл проекта</span>
+            <input
+              type="text"
+              bind:value={draftFilePath}
+              oninput={scheduleDraftSave}
+              onblur={flushDraftNow}
+              placeholder="src/..."
+              class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-cyan-400"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="text-[11px] font-medium text-slate-400">Теги задачи</span>
+            <input
+              type="text"
+              bind:value={draftTags}
+              oninput={scheduleDraftSave}
+              onblur={flushDraftNow}
+              placeholder="auth,db,api"
+              class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-cyan-400"
+            />
+          </label>
+        </div>
       {/if}
 
       <!-- Retention & Plasticity metrics -->
       <div class="rounded-xl border border-slate-800 bg-[#06080d]/80 p-3 space-y-2">
         <div class="flex items-center justify-between text-xs">
-          <span class="text-slate-400">Удержанность (Retention)</span>
+          <span class="text-slate-400">Удержанность памяти</span>
           <span class="font-mono text-cyan-300">{Math.round(node.retention * 100)}%</span>
         </div>
         <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
@@ -216,6 +339,38 @@
           <span>~{node.tokenEstimate} ток.</span>
         </div>
       </div>
+
+      <!-- File Grounding & Freshness Status -->
+      {#if node.filePath}
+        <div
+          class="rounded-xl border p-2.5 text-[11px] {staleEntry
+            ? 'border-amber-500/40 bg-amber-950/20'
+            : 'border-slate-800 bg-[#06080d]/75'}"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-medium {staleEntry ? 'text-amber-200' : 'text-slate-300'}">
+              {staleEntry
+                ? staleEntry.status === 'missing'
+                  ? 'Привязанный файл не найден'
+                  : 'Файл изменён на диске (возможно устарел)'
+                : 'Привязка к файлу актуальна'}
+            </span>
+            {#if staleEntry && staleEntry.status === 'stale'}
+              <button
+                type="button"
+                disabled={verifyingFile}
+                onclick={() => handleVerifyFile(node.id)}
+                class="shrink-0 rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30"
+              >
+                {verifyingFile ? '...' : 'Обновить хэш'}
+              </button>
+            {/if}
+          </div>
+          <p class="mt-1 truncate font-mono text-[10px] text-slate-400" title={node.filePath}>
+            {node.filePath}
+          </p>
+        </div>
+      {/if}
 
       {#if viewMode === 'read'}
         <div class="space-y-1.5">
@@ -244,8 +399,9 @@
           <span class="text-xs font-medium text-slate-300">Содержимое памяти (Markdown)</span>
           <textarea
             rows={8}
-            value={node.content}
-            oninput={(e) => brainStore.updateNode(node.id, { content: e.currentTarget.value })}
+            bind:value={draftContent}
+            oninput={scheduleDraftSave}
+            onblur={flushDraftNow}
             class="w-full resize-y rounded-lg border border-slate-700/80 bg-[#06080d] p-3 font-mono text-xs leading-relaxed text-slate-200 outline-none focus:border-cyan-400"
           ></textarea>
         </label>
@@ -331,10 +487,10 @@
             </select>
             <select
               bind:value={linkRelation}
-              class="w-24 rounded-lg border border-slate-700/80 bg-[#06080d] px-1.5 py-1 text-xs text-slate-300 outline-none"
+              class="w-28 rounded-lg border border-slate-700/80 bg-[#06080d] px-1.5 py-1 text-xs text-slate-300 outline-none"
             >
               {#each RELATIONS as rel}
-                <option value={rel}>{rel}</option>
+                <option value={rel.id}>{rel.label}</option>
               {/each}
             </select>
             <button
@@ -408,13 +564,33 @@
       >
         Подкрепить
       </button>
-      <button
-        type="button"
-        onclick={() => brainStore.deleteNode(node.id)}
-        class="rounded-lg bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/30 transition hover:bg-rose-500/20"
-      >
-        Удалить
-      </button>
+      {#if !confirmDelete}
+        <button
+          type="button"
+          onclick={() => (confirmDelete = true)}
+          class="rounded-lg bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/30 transition hover:bg-rose-500/20"
+        >
+          Удалить
+        </button>
+      {:else}
+        <button
+          type="button"
+          onclick={() => {
+            confirmDelete = false;
+            void brainStore.deleteNode(node.id);
+          }}
+          class="rounded-lg bg-rose-500 px-3 py-2 text-xs font-semibold text-white transition hover:bg-rose-400"
+        >
+          Точно?
+        </button>
+        <button
+          type="button"
+          onclick={() => (confirmDelete = false)}
+          class="rounded-lg px-2 py-2 text-xs text-slate-400 hover:bg-slate-800"
+        >
+          Отмена
+        </button>
+      {/if}
     </div>
   {:else}
     <div class="flex h-full flex-col items-center justify-center p-6 text-center text-slate-400">

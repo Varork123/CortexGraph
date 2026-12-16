@@ -9,6 +9,7 @@ use std::sync::{Arc, RwLock};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::brain::scanner::{self, ProjectScanReport};
 use crate::brain::sleep::{self, SleepConsolidationReport};
 use crate::db::cartridges::{
     self, build_registry_summary, cartridges_folder_path, get_project_binding, load_registry,
@@ -17,10 +18,12 @@ use crate::db::cartridges::{
 };
 use crate::db::importer::{self, ObsidianImportReport};
 use crate::db::queries::{
-    self, CommitNodeInput, CommitNodeResult, ContradictionFlag, EdgeRelation, GraphSnapshot,
-    LinkedNodeSummary, MemoryEdgeRecord, MemoryNodeRecord, NodeRevisionRecord, RecallResult,
-    UpdateNodeInput,
+    self, BrainHealthReport, CommitNodeInput, CommitNodeResult, ContradictionFlag, EdgeRelation,
+    GraphSnapshot, LinkedNodeSummary, MemoryEdgeRecord, MemoryNodeRecord, NodeRevisionRecord,
+    NodeType, RecallResult, UpdateNodeInput,
 };
+use crate::db::snapshots::{self, BrainSnapshotInfo};
+use crate::db::templates::{self, CartridgeTemplateId, CartridgeTemplateInfo};
 use crate::db::BrainDatabase;
 use crate::mcp::installer::{self, McpClientStatus, McpInstallSummary};
 use crate::mcp::ipc::{
@@ -108,11 +111,8 @@ pub fn save_ui_preferences(
     prefs: &UiPreferences,
 ) -> Result<(), String> {
     let path = ui_preferences_path(app_data_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let json = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
-    std::fs::write(&path, format!("{json}\n")).map_err(|e| e.to_string())
+    db::atomic_write_string(&path, &format!("{json}\n")).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -210,13 +210,29 @@ fn recall_memory(
     query: String,
     limit: Option<usize>,
     min_retention: Option<f64>,
+    focus: Option<String>,
 ) -> Result<RecallResult, String> {
     let db = state.current_db()?;
-    let recall = queries::hybrid_recall(
+    let reg = load_registry(&state.app_data_dir, &state.default_brain_path);
+    let project_root = get_project_binding(&reg, db.path()).map(PathBuf::from);
+    let focus_tags: Vec<String> = focus
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let recall = queries::hybrid_recall_with_options(
         &db,
         &query,
         limit.unwrap_or(4),
         min_retention.unwrap_or(0.05),
+        if focus_tags.is_empty() {
+            None
+        } else {
+            Some(&focus_tags)
+        },
+        project_root.as_deref(),
     )
     .map_err(|e| e.to_string())?;
 
@@ -284,10 +300,157 @@ fn simulate_forgetting(
 
 #[tauri::command]
 fn run_sleep_consolidation(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SleepConsolidationReport, String> {
     let db = state.current_db()?;
-    sleep::run_consolidation(&db).map_err(|e| e.to_string())
+    let report = sleep::run_consolidation(&db).map_err(|e| e.to_string())?;
+    if let Ok(snapshot) = queries::load_graph_snapshot(&db) {
+        let _ = app.emit("brain://graph-synced", &snapshot);
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreSnapshotResult {
+    restored_snapshot: BrainSnapshotInfo,
+    snapshot: GraphSnapshot,
+}
+
+#[tauri::command]
+fn get_brain_health(state: State<'_, AppState>) -> Result<BrainHealthReport, String> {
+    let db = state.current_db()?;
+    let reg = load_registry(&state.app_data_dir, &state.default_brain_path);
+    let project_root = get_project_binding(&reg, db.path()).map(PathBuf::from);
+    let snap_dir = snapshots::snapshots_dir_for_app(&state.app_data_dir, db.path());
+    let snaps = snapshots::list_snapshots_in_dir(&snap_dir, &db.display_name());
+    queries::compute_brain_health(&db, project_root.as_deref(), snaps.len())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn verify_node_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<MemoryNodeRecord, String> {
+    let db = state.current_db()?;
+    let reg = load_registry(&state.app_data_dir, &state.default_brain_path);
+    let project_root = get_project_binding(&reg, db.path()).map(PathBuf::from);
+    let updated = queries::verify_node_file_freshness(&db, &node_id, project_root.as_deref())
+        .map_err(|e| e.to_string())?;
+    if let Ok(snapshot) = queries::load_graph_snapshot(&db) {
+        let _ = app.emit("brain://graph-synced", &snapshot);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn scan_project_structure(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_path: Option<String>,
+    commit_to_brain: Option<bool>,
+) -> Result<ProjectScanReport, String> {
+    let db = state.current_db()?;
+    let mut reg = load_registry(&state.app_data_dir, &state.default_brain_path);
+    let target_dir = folder_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| get_project_binding(&reg, db.path()).map(PathBuf::from))
+        .ok_or_else(|| "Не выбрана папка проекта для сканирования".to_string())?;
+
+    let commit = commit_to_brain.unwrap_or(true);
+    let report = scanner::scan_project_structure(&db, &target_dir, commit)
+        .map_err(|e| e.to_string())?;
+
+    if get_project_binding(&reg, db.path()).is_none() {
+        set_project_binding(&mut reg, db.path(), Some(&target_dir.display().to_string()));
+        let _ = save_registry(&state.app_data_dir, &reg);
+    }
+
+    if commit {
+        if let Ok(snapshot) = queries::load_graph_snapshot(&db) {
+            let _ = app.emit("brain://graph-synced", &snapshot);
+        }
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+fn create_brain_snapshot(
+    state: State<'_, AppState>,
+    reason: Option<String>,
+) -> Result<BrainSnapshotInfo, String> {
+    let db = state.current_db()?;
+    let snap_dir = snapshots::snapshots_dir_for_app(&state.app_data_dir, db.path());
+    snapshots::create_snapshot_in_dir(&db, &snap_dir, reason.as_deref().unwrap_or("manual"))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_brain_snapshots(state: State<'_, AppState>) -> Result<Vec<BrainSnapshotInfo>, String> {
+    let db = state.current_db()?;
+    let snap_dir = snapshots::snapshots_dir_for_app(&state.app_data_dir, db.path());
+    Ok(snapshots::list_snapshots_in_dir(
+        &snap_dir,
+        &db.display_name(),
+    ))
+}
+
+#[tauri::command]
+fn restore_brain_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot_path: String,
+) -> Result<RestoreSnapshotResult, String> {
+    let db = state.current_db()?;
+    let snap_dir = snapshots::snapshots_dir_for_app(&state.app_data_dir, db.path());
+    let restored_snapshot =
+        snapshots::restore_snapshot_from_path(&db, &PathBuf::from(&snapshot_path), Some(&snap_dir))
+            .map_err(|e| e.to_string())?;
+    let snapshot = queries::load_graph_snapshot(&db).map_err(|e| e.to_string())?;
+    let _ = app.emit("brain://graph-synced", &snapshot);
+    Ok(RestoreSnapshotResult {
+        restored_snapshot,
+        snapshot,
+    })
+}
+
+#[tauri::command]
+fn bulk_update_memory_nodes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_ids: Vec<String>,
+    node_type: Option<NodeType>,
+    pinned: Option<bool>,
+) -> Result<GraphSnapshot, String> {
+    let db = state.current_db()?;
+    queries::bulk_update_nodes(&db, &node_ids, node_type, pinned).map_err(|e| e.to_string())?;
+    let snapshot = queries::load_graph_snapshot(&db).map_err(|e| e.to_string())?;
+    let _ = app.emit("brain://graph-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn bulk_delete_memory_nodes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_ids: Vec<String>,
+) -> Result<GraphSnapshot, String> {
+    let db = state.current_db()?;
+    queries::bulk_delete_nodes(&db, &node_ids).map_err(|e| e.to_string())?;
+    let snapshot = queries::load_graph_snapshot(&db).map_err(|e| e.to_string())?;
+    let _ = app.emit("brain://graph-synced", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn list_cartridge_templates() -> Vec<CartridgeTemplateInfo> {
+    templates::list_cartridge_templates()
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -392,6 +555,7 @@ fn create_brain_cartridge(
     state: State<'_, AppState>,
     name: String,
     seed_starter: Option<bool>,
+    template_id: Option<String>,
 ) -> Result<GraphSnapshot, String> {
     let slug = sanitize_cartridge_slug(&name);
     let target_dir = cartridges_folder_path(&state.app_data_dir);
@@ -402,8 +566,19 @@ fn create_brain_cartridge(
         suffix += 1;
     }
 
-    let created = BrainDatabase::create_cartridge(&candidate, seed_starter.unwrap_or(false))
-        .map_err(|e| e.to_string())?;
+    let chosen_template = if template_id.is_some() {
+        CartridgeTemplateId::from_str_opt(template_id.as_deref())
+    } else if seed_starter.unwrap_or(false) {
+        CartridgeTemplateId::Demo
+    } else {
+        CartridgeTemplateId::Blank
+    };
+
+    let created = BrainDatabase::create_cartridge(&candidate, false).map_err(|e| e.to_string())?;
+    if chosen_template != CartridgeTemplateId::Blank {
+        templates::apply_cartridge_template(&created, chosen_template)
+            .map_err(|e| e.to_string())?;
+    }
     let snapshot = queries::load_graph_snapshot(&created).map_err(|e| e.to_string())?;
     {
         let mut guard = state
@@ -656,7 +831,16 @@ pub fn run() {
             reset_active_brain,
             import_obsidian_vault,
             get_ui_preferences,
-            set_onboarding_completed
+            set_onboarding_completed,
+            get_brain_health,
+            verify_node_file,
+            scan_project_structure,
+            create_brain_snapshot,
+            list_brain_snapshots,
+            restore_brain_snapshot,
+            bulk_update_memory_nodes,
+            bulk_delete_memory_nodes,
+            list_cartridge_templates
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| {
@@ -695,7 +879,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit node");
         assert!(!committed.created_edges.is_empty());
@@ -726,7 +910,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .expect("tools/list response");
-        assert_eq!(list_resp["result"]["tools"].as_array().map(Vec::len), Some(9));
+        assert_eq!(list_resp["result"]["tools"].as_array().map(Vec::len), Some(11));
 
         let recall_resp = handle_jsonrpc_value(
             &db,
@@ -812,7 +996,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit node");
 
@@ -890,7 +1074,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit first rule");
 
@@ -949,7 +1133,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit peer");
 
@@ -962,7 +1146,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: Some(peer.node.id.clone()),
                 relation: Some(EdgeRelation::DependsOn),
-            },
+                ..Default::default()            },
         )
         .expect("commit winner");
 
@@ -978,7 +1162,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: Some(peer.node.id.clone()),
                 relation: Some(EdgeRelation::DependsOn),
-            },
+                ..Default::default()            },
         )
         .expect("commit duplicate");
 
@@ -1049,7 +1233,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit into blank");
 
@@ -1221,7 +1405,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit temporary node");
 
@@ -1391,7 +1575,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit rebirth");
 
@@ -1404,7 +1588,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit pets");
         assert!(
@@ -1423,7 +1607,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit datastore old");
 
@@ -1436,7 +1620,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit datastore new");
         assert!(
@@ -1466,7 +1650,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("hub");
 
@@ -1479,7 +1663,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: Some(hub.node.id.clone()),
                 relation: Some(EdgeRelation::RelatesTo),
-            },
+                ..Default::default()            },
         )
         .expect("ep1");
 
@@ -1492,7 +1676,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: Some(ep1.node.id.clone()),
                 relation: Some(EdgeRelation::RelatesTo),
-            },
+                ..Default::default()            },
         )
         .expect("ep2");
 
@@ -1513,7 +1697,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: Some(ep1.node.id.clone()),
                 relation: Some(EdgeRelation::RelatesTo),
-            },
+                ..Default::default()            },
         )
         .expect("ep3");
         queries::link_nodes(&db, &ep2.node.id, &hub.node.id, EdgeRelation::RelatesTo).expect("link");
@@ -1528,7 +1712,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("target");
 
@@ -1566,7 +1750,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("monetization");
 
@@ -1579,7 +1763,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("snapback");
 
@@ -1592,7 +1776,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("ui_limit");
 
@@ -1653,7 +1837,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("first");
 
@@ -1766,7 +1950,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("n1");
 
@@ -1779,7 +1963,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: Some(n1.node.id.clone()),
                 relation: Some(EdgeRelation::DependsOn),
-            },
+                ..Default::default()            },
         )
         .expect("n2");
 
@@ -1792,7 +1976,7 @@ mod tests {
                 pinned: Some(true),
                 link_to_id: Some(n1.node.id.clone()),
                 relation: Some(EdgeRelation::RelatesTo),
-            },
+                ..Default::default()            },
         )
         .expect("n3");
 
@@ -1855,7 +2039,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit a");
 
@@ -1868,7 +2052,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: Some(a.node.id.clone()),
                 relation: Some(EdgeRelation::DependsOn),
-            },
+                ..Default::default()            },
         )
         .expect("commit b");
 
@@ -2150,7 +2334,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: None,
                 relation: None,
-            },
+                ..Default::default()            },
         )
         .expect("commit alpha");
         let b = queries::commit_node(
@@ -2162,7 +2346,7 @@ mod tests {
                 pinned: Some(false),
                 link_to_id: Some(a.node.id.clone()),
                 relation: Some(EdgeRelation::RelatesTo),
-            },
+                ..Default::default()            },
         )
         .expect("commit beta");
 

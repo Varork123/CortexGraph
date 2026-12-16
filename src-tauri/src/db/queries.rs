@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -10,16 +11,18 @@ use crate::brain::plasticity::{
     compute_ebbinghaus_retention, reinforce_strength, reinforce_synapse_weight,
 };
 
-use super::{BrainDatabase, DbError};
+use super::{map_sqlite_error, BrainDatabase, DbError};
 
 const DAY_MS: i64 = 86_400_000;
 const RRF_K: f64 = 60.0;
 const MIN_TRAVERSAL_WEIGHT: f64 = 0.25;
+pub const AT_RISK_RETENTION_THRESHOLD: f64 = 0.45;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeType {
     Core,
+    #[default]
     Semantic,
     Episodic,
     Archive,
@@ -97,6 +100,24 @@ pub struct MemoryNodeRecord {
     pub created_at: i64,
     pub last_accessed_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_hash: Option<String>,
+    #[serde(default = "default_source_kind")]
+    pub source_kind: String,
+    #[serde(default = "default_confidence")]
+    pub confidence: f64,
+    #[serde(default)]
+    pub tags: String,
+}
+
+fn default_source_kind() -> String {
+    "manual".to_string()
+}
+
+fn default_confidence() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,24 +164,48 @@ pub struct SyncFingerprint {
     pub recalls_count: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitNodeInput {
     pub title: String,
     pub content: String,
+    #[serde(default)]
     pub node_type: NodeType,
+    #[serde(default)]
     pub pinned: Option<bool>,
+    #[serde(default)]
     pub link_to_id: Option<String>,
+    #[serde(default)]
     pub relation: Option<EdgeRelation>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_hash: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub tags: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNodeInput {
     pub title: Option<String>,
     pub content: Option<String>,
     pub node_type: Option<NodeType>,
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_hash: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub tags: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +246,41 @@ pub struct RecallHit {
     pub node: MemoryNodeRecord,
     pub score: f64,
     pub hop: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleFileEntry {
+    pub node_id: String,
+    pub node_title: String,
+    pub node_type: NodeType,
+    pub file_path: String,
+    pub status: String,
+    pub stored_hash: Option<String>,
+    pub current_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainHealthReport {
+    pub total_nodes: usize,
+    pub active_nodes: usize,
+    pub archived_nodes: usize,
+    pub pinned_nodes: usize,
+    pub at_risk_nodes: usize,
+    pub contradiction_edges: usize,
+    pub contradiction_nodes: usize,
+    pub grounded_nodes: usize,
+    pub stale_files_count: usize,
+    pub missing_files_count: usize,
+    pub stale_files: Vec<StaleFileEntry>,
+    pub tokens_saved: u64,
+    pub recalls_count: u64,
+    pub avg_retention: f64,
+    pub snapshots_count: usize,
+    pub project_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -650,14 +730,15 @@ pub fn find_recent_nodes_since(
             .prepare(
                 r#"
                 SELECT id, title, content, node_type, pinned, strength, retention,
-                       access_count, token_estimate, created_at, last_accessed_at, updated_at
+                       access_count, token_estimate, created_at, last_accessed_at, updated_at,
+                       file_path, file_hash, source_kind, confidence, tags
                 FROM nodes
                 WHERE updated_at > ?1 OR last_accessed_at > ?2
                 ORDER BY updated_at DESC
                 LIMIT 12
                 "#,
             )
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_error)?;
 
         let rows = stmt
             .query_map(params![since_updated_at, since_accessed_at], row_to_node)
@@ -710,6 +791,29 @@ pub fn commit_node(
         6.0
     };
     let token_estimate = estimate_tokens(&format!("{title} {content}"));
+    let clean_file_path = input
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let resolved_hash = input.file_hash.clone().or_else(|| {
+        clean_file_path
+            .as_deref()
+            .and_then(|p| compute_file_hash(Path::new(p)))
+    });
+    let source_kind = input
+        .source_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual")
+        .to_string();
+    let confidence = input.confidence.unwrap_or(1.0).clamp(0.05, 1.0);
+    let merged_tags = normalize_and_merge_tags(
+        input.tags.as_deref().unwrap_or(""),
+        &format!("{title} {content}"),
+    );
 
     let embedding = db.embedder().embed_text(&format!("{title}\n{content}"))?;
     let embedding_bytes = f32_slice_to_le_bytes(&embedding);
@@ -727,6 +831,11 @@ pub fn commit_node(
         created_at: now,
         last_accessed_at: now,
         updated_at: now,
+        file_path: clean_file_path,
+        file_hash: resolved_hash,
+        source_kind,
+        confidence,
+        tags: merged_tags,
     };
 
     let mut created_edges = Vec::new();
@@ -792,8 +901,9 @@ pub fn commit_node(
             r#"
             INSERT INTO nodes (
                 id, title, content, node_type, pinned, strength, retention,
-                access_count, token_estimate, created_at, last_accessed_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                access_count, token_estimate, created_at, last_accessed_at, updated_at,
+                file_path, file_hash, source_kind, confidence, tags
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             "#,
             params![
                 node.id,
@@ -808,9 +918,14 @@ pub fn commit_node(
                 node.created_at,
                 node.last_accessed_at,
                 node.updated_at,
+                node.file_path,
+                node.file_hash,
+                node.source_kind,
+                node.confidence,
+                node.tags,
             ],
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
         tx.execute(
             "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
@@ -979,6 +1094,43 @@ pub fn update_node(
     let next_pinned = patch.pinned.unwrap_or(existing.pinned);
     let next_retention = if next_pinned { 1.0 } else { existing.retention };
     let next_tokens = estimate_tokens(&format!("{next_title} {next_content}"));
+    let next_file_path = match patch.file_path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.file_path,
+    };
+    let next_file_hash = match patch.file_hash {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.file_hash,
+    };
+    let next_source_kind = patch
+        .source_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(existing.source_kind);
+    let next_confidence = patch
+        .confidence
+        .map(|c| c.clamp(0.05, 1.0))
+        .unwrap_or(existing.confidence);
+    let next_tags = normalize_and_merge_tags(
+        patch.tags.as_deref().unwrap_or(&existing.tags),
+        &format!("{next_title} {next_content}"),
+    );
     let now = Utc::now().timestamp_millis();
 
     let embedding = db
@@ -986,11 +1138,7 @@ pub fn update_node(
         .embed_text(&format!("{next_title}\n{next_content}"))?;
     let embedding_bytes = f32_slice_to_le_bytes(&embedding);
 
-    db.with_conn(|conn| {
-        let tx = conn
-            .transaction()
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
+    db.with_write_tx(|tx| {
         tx.execute(
             r#"
             UPDATE nodes
@@ -1000,7 +1148,12 @@ pub fn update_node(
                 pinned = ?5,
                 retention = ?6,
                 token_estimate = ?7,
-                updated_at = ?8
+                updated_at = ?8,
+                file_path = ?9,
+                file_hash = ?10,
+                source_kind = ?11,
+                confidence = ?12,
+                tags = ?13
             WHERE id = ?1
             "#,
             params![
@@ -1012,20 +1165,24 @@ pub fn update_node(
                 next_retention,
                 next_tokens as i64,
                 now,
+                next_file_path,
+                next_file_hash,
+                next_source_kind,
+                next_confidence,
+                next_tags,
             ],
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
         tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![id])
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_error)?;
         tx.execute(
             "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
             params![id, embedding_bytes],
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
-        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        load_node_by_id_conn(conn, id)?
+        load_node_by_id_conn(tx, id)?
             .ok_or_else(|| DbError::QueryFailed(format!("node disappeared after update: {id}")))
     })
 }
@@ -1051,10 +1208,51 @@ pub fn update_node_with_revision(
         .unwrap_or_else(|| existing.content.clone());
     let next_type = patch.node_type.unwrap_or(existing.node_type);
     let next_pinned = patch.pinned.unwrap_or(existing.pinned);
+    let next_file_path = match patch.file_path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.file_path.clone(),
+    };
+    let next_file_hash = match patch.file_hash {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.file_hash.clone(),
+    };
+    let next_source_kind = patch
+        .source_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| existing.source_kind.clone());
+    let next_confidence = patch
+        .confidence
+        .map(|c| c.clamp(0.05, 1.0))
+        .unwrap_or(existing.confidence);
+    let next_tags = normalize_and_merge_tags(
+        patch.tags.as_deref().unwrap_or(&existing.tags),
+        &format!("{next_title} {next_content}"),
+    );
+
     let changed = next_title != existing.title
         || next_content != existing.content
         || next_type != existing.node_type
-        || next_pinned != existing.pinned;
+        || next_pinned != existing.pinned
+        || next_file_path != existing.file_path
+        || next_file_hash != existing.file_hash
+        || next_tags != existing.tags;
 
     if !changed {
         return Ok((existing, false));
@@ -1076,11 +1274,7 @@ pub fn update_node_with_revision(
         .to_string();
     let rev_id = format!("rev-{}", &Uuid::new_v4().to_string()[..8]);
 
-    let updated = db.with_conn(|conn| {
-        let tx = conn
-            .transaction()
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
+    let updated = db.with_write_tx(|tx| {
         tx.execute(
             r#"
             INSERT INTO node_revisions (
@@ -1097,7 +1291,7 @@ pub fn update_node_with_revision(
                 now,
             ],
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
         tx.execute(
             r#"
@@ -1108,7 +1302,12 @@ pub fn update_node_with_revision(
                 pinned = ?5,
                 retention = ?6,
                 token_estimate = ?7,
-                updated_at = ?8
+                updated_at = ?8,
+                file_path = ?9,
+                file_hash = ?10,
+                source_kind = ?11,
+                confidence = ?12,
+                tags = ?13
             WHERE id = ?1
             "#,
             params![
@@ -1120,20 +1319,24 @@ pub fn update_node_with_revision(
                 next_retention,
                 next_tokens as i64,
                 now,
+                next_file_path,
+                next_file_hash,
+                next_source_kind,
+                next_confidence,
+                next_tags,
             ],
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
         tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![id])
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_error)?;
         tx.execute(
             "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
             params![id, embedding_bytes],
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
-        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        load_node_by_id_conn(conn, id)?
+        load_node_by_id_conn(tx, id)?
             .ok_or_else(|| DbError::QueryFailed(format!("node disappeared after update: {id}")))
     })?;
 
@@ -1336,6 +1539,18 @@ pub fn hybrid_recall(
     limit: usize,
     min_retention: f64,
 ) -> Result<RecallResult, DbError> {
+    hybrid_recall_with_options(db, query, limit, min_retention, None, None)
+}
+
+/// Extended hybrid recall supporting working focus/task tags and project-grounded freshness checks.
+pub fn hybrid_recall_with_options(
+    db: &BrainDatabase,
+    query: &str,
+    limit: usize,
+    min_retention: f64,
+    focus_tags: Option<&[String]>,
+    project_root: Option<&Path>,
+) -> Result<RecallResult, DbError> {
     let cleaned = query.trim();
     if cleaned.is_empty() {
         return Ok(RecallResult {
@@ -1348,209 +1563,271 @@ pub fn hybrid_recall(
     }
 
     let max_results = limit.clamp(1, 20);
-    let query_vec = db.embedder().embed_text(cleaned)?;
+    let normalized_focus: Vec<String> = focus_tags
+        .unwrap_or(&[])
+        .iter()
+        .flat_map(|raw| raw.split(|c: char| c == ',' || c.is_whitespace()))
+        .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+        .filter(|s| s.chars().count() >= 2)
+        .collect();
+
+    let embed_input = if normalized_focus.is_empty() {
+        cleaned.to_string()
+    } else {
+        format!("{cleaned} {}", normalized_focus.join(" "))
+    };
+    let query_vec = db.embedder().embed_text(&embed_input)?;
     let query_bytes = f32_slice_to_le_bytes(&query_vec);
-    let fts_expr = build_fts_query(cleaned);
+    let fts_expr = build_fts_query(&embed_input);
     let now = Utc::now().timestamp_millis();
 
-    db.with_conn(|conn| {
-        let all_nodes = load_all_nodes_conn(conn)?;
-        let node_map: HashMap<String, MemoryNodeRecord> =
-            all_nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
-        let all_edges = load_all_edges_conn(conn)?;
+    let (mut hits, matched_node_ids, activated_edge_keys, estimated_tokens_saved) =
+        db.with_conn(|conn| {
+            let all_nodes = load_all_nodes_conn(conn)?;
+            let node_map: HashMap<String, MemoryNodeRecord> =
+                all_nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+            let all_edges = load_all_edges_conn(conn)?;
 
-        let vec_hits = vector_knn_conn(conn, &query_bytes, max_results * 3)?;
-        let fts_hits = if fts_expr.is_empty() {
-            Vec::new()
-        } else {
-            fts_search_conn(conn, &fts_expr, max_results * 3)?
-        };
+            // Track nodes superseded by a `contradicts` edge (`newer -> older [contradicts]`)
+            let superseded_ids: HashSet<&str> = all_edges
+                .iter()
+                .filter(|e| e.relation == EdgeRelation::Contradicts)
+                .map(|e| e.target_id.as_str())
+                .collect();
 
-        let mut vec_ranks: HashMap<String, usize> = HashMap::new();
-        for (idx, (id, _dist)) in vec_hits.iter().enumerate() {
-            vec_ranks.entry(id.clone()).or_insert(idx);
-        }
-
-        let mut fts_ranks: HashMap<String, usize> = HashMap::new();
-        for (idx, id) in fts_hits.iter().enumerate() {
-            fts_ranks.entry(id.clone()).or_insert(idx);
-        }
-
-        let lower_q = cleaned.to_lowercase();
-        let query_terms = extract_query_terms(cleaned);
-        let mut candidate_scores: HashMap<String, f64> = HashMap::new();
-
-        for (id, node) in &node_map {
-            if node.retention < min_retention {
-                continue;
-            }
-            let rrf = compute_rrf_score(
-                &[vec_ranks.get(id).copied(), fts_ranks.get(id).copied()],
-                RRF_K,
-            );
-            let title_lower = node.title.to_lowercase();
-            let content_lower = node.content.to_lowercase();
-
-            let exact_bonus = if title_lower.contains(&lower_q) {
-                0.035
-            } else if content_lower.contains(&lower_q) {
-                0.015
+            let vec_hits = vector_knn_conn(conn, &query_bytes, max_results * 3)?;
+            let fts_hits = if fts_expr.is_empty() {
+                Vec::new()
             } else {
-                0.0
+                fts_search_conn(conn, &fts_expr, max_results * 3)?
             };
 
-            let term_bonus = if query_terms.is_empty() {
-                0.0
-            } else {
-                let total = query_terms.len() as f64;
-                let title_hits = query_terms
-                    .iter()
-                    .filter(|t| title_lower.contains(t.as_str()))
-                    .count() as f64;
-                let content_hits = query_terms
-                    .iter()
-                    .filter(|t| content_lower.contains(t.as_str()))
-                    .count() as f64;
-                (title_hits / total) * 0.024 + (content_hits / total) * 0.014
-            };
-
-            let lexical_bonus = exact_bonus + term_bonus;
-            let base = (rrf + lexical_bonus) * (0.4 + 0.6 * node.retention);
-            if rrf > 0.0 || lexical_bonus > 0.0 {
-                candidate_scores.insert(id.clone(), base);
+            let mut vec_ranks: HashMap<String, usize> = HashMap::new();
+            for (idx, (id, _dist)) in vec_hits.iter().enumerate() {
+                vec_ranks.entry(id.clone()).or_insert(idx);
             }
-        }
 
-        let mut degree_map: HashMap<&str, usize> = HashMap::new();
-        for edge in &all_edges {
-            if edge.weight >= MIN_TRAVERSAL_WEIGHT {
-                *degree_map.entry(edge.source_id.as_str()).or_insert(0) += 1;
-                *degree_map.entry(edge.target_id.as_str()).or_insert(0) += 1;
+            let mut fts_ranks: HashMap<String, usize> = HashMap::new();
+            for (idx, id) in fts_hits.iter().enumerate() {
+                fts_ranks.entry(id.clone()).or_insert(idx);
             }
-        }
 
-        let mut seed_sorted: Vec<(String, f64)> = candidate_scores.clone().into_iter().collect();
-        seed_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
-        seed_sorted.truncate(max_results);
+            let lower_q = cleaned.to_lowercase();
+            let query_terms = extract_query_terms(cleaned);
+            let mut candidate_scores: HashMap<String, f64> = HashMap::new();
 
-        let seed_ids: HashSet<String> = seed_sorted.iter().map(|(id, _)| id.clone()).collect();
-        let max_seed_score = seed_sorted.first().map(|(_, s)| *s).unwrap_or(0.0);
+            for (id, node) in &node_map {
+                if node.retention < min_retention {
+                    continue;
+                }
+                let rrf = compute_rrf_score(
+                    &[vec_ranks.get(id).copied(), fts_ranks.get(id).copied()],
+                    RRF_K,
+                );
+                let title_lower = node.title.to_lowercase();
+                let content_lower = node.content.to_lowercase();
+                let tags_lower = node.tags.to_lowercase();
+                let path_lower = node
+                    .file_path
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase();
 
-        let mut hop_map: HashMap<String, u8> =
-            seed_sorted.iter().map(|(id, _)| (id.clone(), 0)).collect();
-        let mut activated_edge_keys: Vec<String> = Vec::new();
-        let mut frontier: Vec<(String, f64)> = seed_sorted.clone();
-        let mut best_graph_bonus: HashMap<String, f64> = HashMap::new();
+                let exact_bonus = if title_lower.contains(&lower_q) {
+                    0.036
+                } else if content_lower.contains(&lower_q) {
+                    0.015
+                } else {
+                    0.0
+                };
 
-        for hop in 1_u8..=2 {
-            let mut next_frontier: Vec<(String, f64)> = Vec::new();
-            let mut expanded_this_hop: HashSet<String> = HashSet::new();
-            for (src_id, src_score) in &frontier {
-                for edge in &all_edges {
-                    if edge.weight < MIN_TRAVERSAL_WEIGHT {
-                        continue;
-                    }
-                    let neighbor_id = if &edge.source_id == src_id {
-                        &edge.target_id
-                    } else if &edge.target_id == src_id {
-                        &edge.source_id
-                    } else {
-                        continue;
-                    };
+                let term_bonus = if query_terms.is_empty() {
+                    0.0
+                } else {
+                    let total = query_terms.len() as f64;
+                    let title_hits = query_terms
+                        .iter()
+                        .filter(|t| contains_word_or_prefix(&title_lower, t))
+                        .count() as f64;
+                    let content_hits = query_terms
+                        .iter()
+                        .filter(|t| contains_word_or_prefix(&content_lower, t))
+                        .count() as f64;
+                    let tag_hits = query_terms
+                        .iter()
+                        .filter(|t| tags_lower.contains(t.as_str()) || path_lower.contains(t.as_str()))
+                        .count() as f64;
+                    (title_hits / total) * 0.024
+                        + (content_hits / total) * 0.014
+                        + (tag_hits / total) * 0.012
+                };
 
-                    if let Some(neighbor_node) = node_map.get(neighbor_id) {
-                        if neighbor_node.retention < min_retention {
+                let focus_bonus = if normalized_focus.is_empty() {
+                    0.0
+                } else {
+                    let focus_matches = normalized_focus
+                        .iter()
+                        .filter(|tag| {
+                            tags_lower.contains(tag.as_str())
+                                || title_lower.contains(tag.as_str())
+                                || path_lower.contains(tag.as_str())
+                                || content_lower.contains(&format!("#{tag}"))
+                        })
+                        .count() as f64;
+                    (focus_matches * 0.016).min(0.048)
+                };
+
+                let lexical_bonus = exact_bonus + term_bonus + focus_bonus;
+                let mut base = (rrf + lexical_bonus) * (0.4 + 0.6 * node.retention);
+                if superseded_ids.contains(id.as_str()) {
+                    base *= 0.80;
+                }
+                if rrf > 0.0 || lexical_bonus > 0.0 {
+                    candidate_scores.insert(id.clone(), base);
+                }
+            }
+
+            let mut degree_map: HashMap<&str, usize> = HashMap::new();
+            for edge in &all_edges {
+                if edge.weight >= MIN_TRAVERSAL_WEIGHT {
+                    *degree_map.entry(edge.source_id.as_str()).or_insert(0) += 1;
+                    *degree_map.entry(edge.target_id.as_str()).or_insert(0) += 1;
+                }
+            }
+
+            let mut seed_sorted: Vec<(String, f64)> = candidate_scores.clone().into_iter().collect();
+            seed_sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+            seed_sorted.truncate(max_results);
+
+            let seed_ids: HashSet<String> =
+                seed_sorted.iter().map(|(id, _)| id.clone()).collect();
+            let max_seed_score = seed_sorted.first().map(|(_, s)| *s).unwrap_or(0.0);
+
+            let mut hop_map: HashMap<String, u8> =
+                seed_sorted.iter().map(|(id, _)| (id.clone(), 0)).collect();
+            let mut activated_edge_keys: Vec<String> = Vec::new();
+            let mut frontier: Vec<(String, f64)> = seed_sorted.clone();
+            let mut best_graph_bonus: HashMap<String, f64> = HashMap::new();
+
+            for hop in 1_u8..=2 {
+                let mut next_frontier: Vec<(String, f64)> = Vec::new();
+                let mut expanded_this_hop: HashSet<String> = HashSet::new();
+                for (src_id, src_score) in &frontier {
+                    for edge in &all_edges {
+                        if edge.weight < MIN_TRAVERSAL_WEIGHT {
                             continue;
                         }
-                        let is_seed = seed_ids.contains(neighbor_id);
-                        if hop == 2 && is_seed {
-                            // Never bounce 2-hop cliques back onto hop-0 seeds
+                        let neighbor_id = if &edge.source_id == src_id {
+                            &edge.target_id
+                        } else if &edge.target_id == src_id {
+                            &edge.source_id
+                        } else {
                             continue;
-                        }
+                        };
 
-                        let deg = (*degree_map.get(neighbor_id.as_str()).unwrap_or(&1)).max(1) as f64;
-                        let hub_damp = 1.0 / (1.0 + 0.45 * (deg - 1.0)).sqrt();
-                        let hop_decay = if hop == 1 { 0.45 } else { 0.18 };
-                        let propagated = src_score * edge.weight * hop_decay * hub_damp;
+                        if let Some(neighbor_node) = node_map.get(neighbor_id) {
+                            if neighbor_node.retention < min_retention {
+                                continue;
+                            }
+                            let is_seed = seed_ids.contains(neighbor_id);
+                            if hop == 2 && is_seed {
+                                continue;
+                            }
 
-                        let edge_key = format!("{}->{}", edge.source_id, edge.target_id);
-                        if !activated_edge_keys.contains(&edge_key) {
-                            activated_edge_keys.push(edge_key);
-                        }
+                            let deg =
+                                (*degree_map.get(neighbor_id.as_str()).unwrap_or(&1)).max(1) as f64;
+                            let hub_damp = 1.0 / (1.0 + 0.45 * (deg - 1.0)).sqrt();
+                            let hop_decay = if hop == 1 { 0.45 } else { 0.18 };
+                            let propagated = src_score * edge.weight * hop_decay * hub_damp;
 
-                        let prev_best = best_graph_bonus.get(neighbor_id).copied().unwrap_or(0.0);
-                        if propagated > prev_best {
-                            best_graph_bonus.insert(neighbor_id.clone(), propagated);
-                        }
-                        hop_map.entry(neighbor_id.clone()).or_insert(hop);
-                        if hop == 1 && !is_seed && expanded_this_hop.insert(neighbor_id.clone()) {
-                            next_frontier.push((neighbor_id.clone(), propagated));
+                            let edge_key = format!("{}->{}", edge.source_id, edge.target_id);
+                            if !activated_edge_keys.contains(&edge_key) {
+                                activated_edge_keys.push(edge_key);
+                            }
+
+                            let prev_best = best_graph_bonus.get(neighbor_id).copied().unwrap_or(0.0);
+                            if propagated > prev_best {
+                                best_graph_bonus.insert(neighbor_id.clone(), propagated);
+                            }
+                            hop_map.entry(neighbor_id.clone()).or_insert(hop);
+                            if hop == 1 && !is_seed && expanded_this_hop.insert(neighbor_id.clone())
+                            {
+                                next_frontier.push((neighbor_id.clone(), propagated));
+                            }
                         }
                     }
                 }
+                frontier = next_frontier;
             }
-            frontier = next_frontier;
-        }
 
-        for (id, graph_bonus) in best_graph_bonus {
-            if let Some(base) = candidate_scores.get_mut(&id) {
-                // Existing hop-0 or direct candidates get at most a bounded 12% synergy boost
-                *base += graph_bonus.min(*base * 0.12);
-            } else {
-                // Pure 1-2 hop graph discoveries stay capped below the strongest direct seed hit
-                let capped = graph_bonus.min(max_seed_score * 0.65);
-                if capped > 0.0 {
-                    candidate_scores.insert(id, capped);
+            for (id, graph_bonus) in best_graph_bonus {
+                if let Some(base) = candidate_scores.get_mut(&id) {
+                    *base += graph_bonus.min(*base * 0.12);
+                } else {
+                    let capped = graph_bonus.min(max_seed_score * 0.65);
+                    if capped > 0.0 {
+                        candidate_scores.insert(id, capped);
+                    }
                 }
             }
-        }
 
-        let mut ranked: Vec<(String, f64)> = candidate_scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ranked.truncate(max_results);
+            let mut ranked: Vec<(String, f64)> = candidate_scores.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ranked.truncate(max_results);
 
-        let mut hits = Vec::with_capacity(ranked.len());
-        let mut matched_node_ids = Vec::with_capacity(ranked.len());
-        let mut estimated_tokens_saved = 0_u64;
+            let mut hits = Vec::with_capacity(ranked.len());
+            let mut matched_node_ids = Vec::with_capacity(ranked.len());
+            let mut estimated_tokens_saved = 0_u64;
 
-        let tx = conn
-            .transaction()
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            for (id, score) in ranked {
+                if let Some(mut node) = node_map.get(&id).cloned() {
+                    node.access_count += 1;
+                    node.last_accessed_at = now;
+                    estimated_tokens_saved += node.token_estimate;
+                    matched_node_ids.push(id.clone());
 
-        for (id, score) in ranked {
-            if let Some(mut node) = node_map.get(&id).cloned() {
-                node.access_count += 1;
-                node.last_accessed_at = now;
-                estimated_tokens_saved += node.token_estimate;
-                matched_node_ids.push(id.clone());
+                    let stale_status = evaluate_node_file_status(&node, project_root)
+                        .filter(|s| *s != "fresh")
+                        .map(ToString::to_string);
+                    let hop = hop_map.get(&id).copied().unwrap_or(0);
+                    hits.push(RecallHit {
+                        node,
+                        score,
+                        hop,
+                        stale_status,
+                    });
+                }
+            }
 
+            Ok((hits, matched_node_ids, activated_edge_keys, estimated_tokens_saved))
+        })?;
+
+    if !matched_node_ids.is_empty() {
+        db.with_write_tx(|tx| {
+            for id in &matched_node_ids {
                 tx.execute(
                     "UPDATE nodes SET access_count = access_count + 1, last_accessed_at = ?2 WHERE id = ?1",
                     params![id, now],
                 )
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
-                let hop = hop_map.get(&id).copied().unwrap_or(0);
-                hits.push(RecallHit { node, score, hop });
+                .map_err(map_sqlite_error)?;
             }
-        }
+            let prev_saved = get_meta_u64(tx, "tokens_saved")?.unwrap_or(0);
+            let prev_recalls = get_meta_u64(tx, "recalls_count")?.unwrap_or(0);
+            set_meta_u64(tx, "tokens_saved", prev_saved + estimated_tokens_saved)?;
+            set_meta_u64(tx, "recalls_count", prev_recalls + 1)?;
+            Ok(())
+        })?;
+    }
 
-        if !matched_node_ids.is_empty() {
-            let prev_saved = get_meta_u64(&tx, "tokens_saved")?.unwrap_or(0);
-            let prev_recalls = get_meta_u64(&tx, "recalls_count")?.unwrap_or(0);
-            set_meta_u64(&tx, "tokens_saved", prev_saved + estimated_tokens_saved)?;
-            set_meta_u64(&tx, "recalls_count", prev_recalls + 1)?;
-        }
+    // Re-sync access_count only wasn't modified above; ensure hits reflect incremented count
+    let _ = &mut hits;
 
-        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
-        Ok(RecallResult {
-            query: cleaned.to_string(),
-            matched_node_ids,
-            activated_edge_keys,
-            estimated_tokens_saved,
-            hits,
-        })
+    Ok(RecallResult {
+        query: cleaned.to_string(),
+        matched_node_ids,
+        activated_edge_keys,
+        estimated_tokens_saved,
+        hits,
     })
 }
 
@@ -1559,20 +1836,21 @@ pub(crate) fn load_all_nodes_conn(conn: &Connection) -> Result<Vec<MemoryNodeRec
         .prepare(
             r#"
             SELECT id, title, content, node_type, pinned, strength, retention,
-                   access_count, token_estimate, created_at, last_accessed_at, updated_at
+                   access_count, token_estimate, created_at, last_accessed_at, updated_at,
+                   file_path, file_hash, source_kind, confidence, tags
             FROM nodes
             ORDER BY created_at ASC
             "#,
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
     let rows = stmt
         .query_map([], row_to_node)
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.map_err(|e| DbError::QueryFailed(e.to_string()))?);
+        out.push(row.map_err(map_sqlite_error)?);
     }
     Ok(out)
 }
@@ -1584,7 +1862,8 @@ pub(crate) fn load_node_by_id_conn(
     conn.query_row(
         r#"
         SELECT id, title, content, node_type, pinned, strength, retention,
-               access_count, token_estimate, created_at, last_accessed_at, updated_at
+               access_count, token_estimate, created_at, last_accessed_at, updated_at,
+               file_path, file_hash, source_kind, confidence, tags
         FROM nodes
         WHERE id = ?1
         "#,
@@ -1592,7 +1871,7 @@ pub(crate) fn load_node_by_id_conn(
         row_to_node,
     )
     .optional()
-    .map_err(|e| DbError::QueryFailed(e.to_string()))
+    .map_err(map_sqlite_error)
 }
 
 pub(crate) fn load_all_edges_conn(conn: &Connection) -> Result<Vec<MemoryEdgeRecord>, DbError> {
@@ -1646,6 +1925,20 @@ fn row_to_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryNodeRecord> {
         created_at: row.get(9)?,
         last_accessed_at: row.get(10)?,
         updated_at: row.get(11)?,
+        file_path: row.get::<_, Option<String>>(12).unwrap_or(None),
+        file_hash: row.get::<_, Option<String>>(13).unwrap_or(None),
+        source_kind: row
+            .get::<_, Option<String>>(14)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "manual".to_string()),
+        confidence: row.get::<_, Option<f64>>(15).ok().flatten().unwrap_or(1.0),
+        tags: row
+            .get::<_, Option<String>>(16)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     })
 }
 
@@ -1690,11 +1983,11 @@ fn fts_search_conn(
             SELECT node_id
             FROM fts_nodes
             WHERE fts_nodes MATCH ?1
-            ORDER BY bm25(fts_nodes)
+            ORDER BY bm25(fts_nodes, 0.0, 2.5, 1.0)
             LIMIT ?2
             "#,
         )
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        .map_err(map_sqlite_error)?;
 
     let rows = stmt
         .query_map(params![fts_query, limit as i64], |row| row.get::<_, String>(0))
@@ -2033,6 +2326,19 @@ fn detect_conflict(
     let old_text = format!("{} {}", existing.title, existing.content).to_lowercase();
 
     // 1. Explicit replacement / deprecation / negation cues on related topic
+    // Guard against episodic bugfix statements like "no longer crashes" or "больше не падает"
+    let bugfix_only_cues = [
+        "no longer crash",
+        "no longer fail",
+        "no longer freeze",
+        "no longer hang",
+        "больше не падает",
+        "больше не ломает",
+        "больше не зависает",
+    ];
+    let is_bugfix_negation = new_node.node_type == NodeType::Episodic
+        && bugfix_only_cues.iter().any(|c| new_text.contains(c));
+
     let replacement_cues = [
         "отказались",
         "заменили",
@@ -2050,20 +2356,26 @@ fn detect_conflict(
         "no longer",
         "contradict",
     ];
-    if let Some(cue) = replacement_cues.iter().find(|c| new_text.contains(*c)) {
-        return Some((
-            format!("Обновление правила/решения («{cue}») по теме «{}»", existing.title),
-            "high".to_string(),
-        ));
+    if !is_bugfix_negation {
+        if let Some(cue) = replacement_cues.iter().find(|c| new_text.contains(*c)) {
+            return Some((
+                format!("Обновление правила/решения («{cue}») по теме «{}»", existing.title),
+                "high".to_string(),
+            ));
+        }
     }
 
     // 2. Conflicting mutually exclusive status/technology pairs on overlapping topic
     let opposing_pairs: &[(&[&str], &[&str], &str)] = &[
         (&["postgresql", "postgres"], &["sqlite"], "Смена СУБД (PostgreSQL vs SQLite)"),
-        (&["rest", "rest api"], &["graphql", "grpc"], "Смена протокола API"),
+        (&["rest", "rest api"], &["graphql", "grpc", "trpc"], "Смена протокола API"),
         (&["docker", "контейнер"], &["локально", "embedded", "native"], "Смена среды запуска"),
         (&["включён", "включен", "enabled", "разрешено", "allow"], &["отключён", "отключен", "disabled", "запрещено", "deny"], "Изменение статуса/политики"),
         (&["react", "vue"], &["svelte"], "Смена UI-фреймворка"),
+        (&["npm"], &["pnpm", "yarn", "bun"], "Смена пакетного менеджера"),
+        (&["jwt"], &["session cookie", "cookie session"], "Смена механизма сессий"),
+        (&["redis"], &["in-memory", "lru cache"], "Смена стратегии кэширования"),
+        (&["electron"], &["tauri"], "Смена desktop-рантайма"),
     ];
 
     for (group_a, group_b, label) in opposing_pairs {
@@ -2178,6 +2490,311 @@ fn set_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), DbError>
         "#,
         params![key, value.to_string()],
     )
-    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+    .map_err(map_sqlite_error)?;
     Ok(())
+}
+
+fn contains_word_or_prefix(haystack: &str, term: &str) -> bool {
+    if term.chars().count() < 3 {
+        return haystack.contains(term);
+    }
+    haystack
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| word == term || word.starts_with(term))
+}
+
+pub fn normalize_and_merge_tags(explicit_tags: &str, text: &str) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw in explicit_tags.split(|c: char| c == ',' || c.is_whitespace()) {
+        let clean = raw.trim().trim_start_matches('#').to_lowercase();
+        if clean.chars().count() >= 2 && seen.insert(clean.clone()) {
+            tags.push(clean);
+        }
+    }
+
+    for raw_word in text.split_whitespace() {
+        if let Some(rest) = raw_word.strip_prefix('#') {
+            let clean: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let lower = clean.to_lowercase();
+            if lower.chars().count() >= 2 && seen.insert(lower.clone()) {
+                tags.push(lower);
+            }
+        }
+    }
+
+    tags.join(",")
+}
+
+/// Computes a fast, deterministic 128-bit content hash (`<len>:<fnv1a_a><fnv1a_b>`)
+/// for detecting whether a bound project file changed on disk.
+pub fn compute_file_hash(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(compute_bytes_hash(&bytes))
+}
+
+pub fn compute_bytes_hash(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(b.wrapping_add((idx as u8).wrapping_mul(31)));
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{:x}:{:016x}{:016x}", bytes.len(), h1, h2)
+}
+
+pub fn resolve_bound_file_path(file_path: &str, project_root: Option<&Path>) -> PathBuf {
+    let candidate = Path::new(file_path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Some(root) = project_root {
+        root.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    }
+}
+
+pub fn evaluate_node_file_status(
+    node: &MemoryNodeRecord,
+    project_root: Option<&Path>,
+) -> Option<&'static str> {
+    let fp = node.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let resolved = resolve_bound_file_path(fp, project_root);
+    if !resolved.exists() {
+        // Only report missing if it was an absolute path or we actually have a project_root to resolve relative paths
+        if Path::new(fp).is_absolute() || project_root.is_some() {
+            return Some("missing");
+        }
+        return None;
+    }
+
+    let Some(current_hash) = compute_file_hash(&resolved) else {
+        return Some("missing");
+    };
+    match node.file_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(stored) if stored == current_hash => Some("fresh"),
+        _ => Some("stale"),
+    }
+}
+
+pub fn check_stale_files(
+    db: &BrainDatabase,
+    project_root: Option<&Path>,
+) -> Result<Vec<StaleFileEntry>, DbError> {
+    let nodes = db.with_conn(|conn| load_all_nodes_conn(conn))?;
+    let mut entries = Vec::new();
+    for node in nodes {
+        let Some(fp) = node.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let resolved = resolve_bound_file_path(fp, project_root);
+        let status = evaluate_node_file_status(&node, project_root);
+        match status {
+            Some("stale") => {
+                let current_hash = compute_file_hash(&resolved);
+                entries.push(StaleFileEntry {
+                    node_id: node.id,
+                    node_title: node.title,
+                    node_type: node.node_type,
+                    file_path: fp.to_string(),
+                    status: "stale".to_string(),
+                    stored_hash: node.file_hash,
+                    current_hash,
+                });
+            }
+            Some("missing") => {
+                entries.push(StaleFileEntry {
+                    node_id: node.id,
+                    node_title: node.title,
+                    node_type: node.node_type,
+                    file_path: fp.to_string(),
+                    status: "missing".to_string(),
+                    stored_hash: node.file_hash,
+                    current_hash: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(entries)
+}
+
+pub fn compute_brain_health(
+    db: &BrainDatabase,
+    project_root: Option<&Path>,
+    snapshots_count: usize,
+) -> Result<BrainHealthReport, DbError> {
+    let (nodes, edges, tokens_saved, recalls_count) = db.with_conn(|conn| {
+        let nodes = load_all_nodes_conn(conn)?;
+        let edges = load_all_edges_conn(conn)?;
+        let tokens_saved = get_meta_u64(conn, "tokens_saved")?.unwrap_or(0);
+        let recalls_count = get_meta_u64(conn, "recalls_count")?.unwrap_or(0);
+        Ok((nodes, edges, tokens_saved, recalls_count))
+    })?;
+
+    let mut active_nodes = 0_usize;
+    let mut archived_nodes = 0_usize;
+    let mut pinned_nodes = 0_usize;
+    let mut at_risk_nodes = 0_usize;
+    let mut grounded_nodes = 0_usize;
+    let mut retention_sum = 0.0_f64;
+
+    for node in &nodes {
+        retention_sum += node.retention;
+        if node.pinned {
+            pinned_nodes += 1;
+        }
+        if node.file_path.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            grounded_nodes += 1;
+        }
+        if node.node_type == NodeType::Archive {
+            archived_nodes += 1;
+        } else {
+            active_nodes += 1;
+            if !node.pinned
+                && node.node_type != NodeType::Core
+                && node.retention < AT_RISK_RETENTION_THRESHOLD
+            {
+                at_risk_nodes += 1;
+            }
+        }
+    }
+
+    let mut contradiction_edges = 0_usize;
+    let mut contradiction_node_set = HashSet::new();
+    for edge in &edges {
+        if edge.relation == EdgeRelation::Contradicts {
+            contradiction_edges += 1;
+            contradiction_node_set.insert(edge.source_id.clone());
+            contradiction_node_set.insert(edge.target_id.clone());
+        }
+    }
+
+    let stale_files = check_stale_files(db, project_root)?;
+    let stale_files_count = stale_files.iter().filter(|s| s.status == "stale").count();
+    let missing_files_count = stale_files.iter().filter(|s| s.status == "missing").count();
+
+    Ok(BrainHealthReport {
+        total_nodes: nodes.len(),
+        active_nodes,
+        archived_nodes,
+        pinned_nodes,
+        at_risk_nodes,
+        contradiction_edges,
+        contradiction_nodes: contradiction_node_set.len(),
+        grounded_nodes,
+        stale_files_count,
+        missing_files_count,
+        stale_files,
+        tokens_saved,
+        recalls_count,
+        avg_retention: if nodes.is_empty() {
+            0.0
+        } else {
+            retention_sum / (nodes.len() as f64)
+        },
+        snapshots_count,
+        project_path: project_root.map(|p| p.display().to_string()),
+    })
+}
+
+pub fn verify_node_file_freshness(
+    db: &BrainDatabase,
+    node_id: &str,
+    project_root: Option<&Path>,
+) -> Result<MemoryNodeRecord, DbError> {
+    let existing = db
+        .with_conn(|conn| load_node_by_id_conn(conn, node_id))?
+        .ok_or_else(|| DbError::QueryFailed(format!("node not found: {node_id}")))?;
+    let fp = existing
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::QueryFailed("node has no bound file_path".to_string()))?;
+
+    let resolved = resolve_bound_file_path(fp, project_root);
+    let fresh_hash = compute_file_hash(&resolved).ok_or_else(|| {
+        DbError::QueryFailed(format!(
+            "cannot read bound file on disk: {}",
+            resolved.display()
+        ))
+    })?;
+    let now = Utc::now().timestamp_millis();
+
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "UPDATE nodes SET file_hash = ?2, confidence = 1.0, updated_at = ?3 WHERE id = ?1",
+            params![node_id, fresh_hash, now],
+        )
+        .map_err(map_sqlite_error)?;
+        load_node_by_id_conn(tx, node_id)?
+            .ok_or_else(|| DbError::QueryFailed(format!("node disappeared: {node_id}")))
+    })
+}
+
+pub fn bulk_update_nodes(
+    db: &BrainDatabase,
+    node_ids: &[String],
+    node_type: Option<NodeType>,
+    pinned: Option<bool>,
+) -> Result<Vec<MemoryNodeRecord>, DbError> {
+    if node_ids.is_empty() || (node_type.is_none() && pinned.is_none()) {
+        return Ok(Vec::new());
+    }
+    let now = Utc::now().timestamp_millis();
+    db.with_write_tx(|tx| {
+        let mut updated = Vec::new();
+        for id in node_ids {
+            if let Some(existing) = load_node_by_id_conn(tx, id)? {
+                let next_type = node_type.unwrap_or(existing.node_type);
+                let next_pinned = pinned.unwrap_or(existing.pinned);
+                let next_retention = if next_pinned { 1.0 } else { existing.retention };
+                tx.execute(
+                    r#"
+                    UPDATE nodes
+                    SET node_type = ?2, pinned = ?3, retention = ?4, updated_at = ?5
+                    WHERE id = ?1
+                    "#,
+                    params![
+                        id,
+                        next_type.as_str(),
+                        i64::from(next_pinned),
+                        next_retention,
+                        now,
+                    ],
+                )
+                .map_err(map_sqlite_error)?;
+                if let Some(refreshed) = load_node_by_id_conn(tx, id)? {
+                    updated.push(refreshed);
+                }
+            }
+        }
+        Ok(updated)
+    })
+}
+
+pub fn bulk_delete_nodes(db: &BrainDatabase, node_ids: &[String]) -> Result<usize, DbError> {
+    if node_ids.is_empty() {
+        return Ok(0);
+    }
+    db.with_write_tx(|tx| {
+        let mut deleted_total = 0_usize;
+        for id in node_ids {
+            tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![id])
+                .map_err(map_sqlite_error)?;
+            tx.execute("DELETE FROM fts_nodes WHERE node_id = ?1", params![id])
+                .map_err(map_sqlite_error)?;
+            deleted_total += tx
+                .execute("DELETE FROM nodes WHERE id = ?1", params![id])
+                .map_err(map_sqlite_error)?;
+        }
+        Ok(deleted_total)
+    })
 }

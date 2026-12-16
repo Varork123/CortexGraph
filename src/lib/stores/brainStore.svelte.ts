@@ -1,6 +1,9 @@
 import type {
   AgentActivityEvent,
+  BrainHealthReport,
+  BrainSnapshotInfo,
   CartridgeRegistrySummary,
+  CartridgeTemplateInfo,
   ContradictionFlag,
   CreateNodeInput,
   EdgeRelation,
@@ -15,10 +18,12 @@ import type {
   NodeType,
   ObsidianImportReport,
   ObsidianImportResult,
+  ProjectScanReport,
   RecallResult,
   RecallTrace,
   RecallTraceEdge,
   RecallTraceHit,
+  RestoreSnapshotResult,
   RoiMetrics,
   SleepReport,
   SynapsePulse,
@@ -28,7 +33,53 @@ import type {
 
 const DAY_MS = 86_400_000;
 const ARCHIVE_RETENTION_THRESHOLD = 0.25;
+const AT_RISK_RETENTION_THRESHOLD = 0.45;
 const ONBOARDING_STORAGE_KEY = 'cortexgraph:onboarding_completed';
+
+const FALLBACK_TEMPLATES: CartridgeTemplateInfo[] = [
+  {
+    id: 'blank',
+    title: 'Чистый картридж',
+    description: 'Пустой .brain без узлов — идеально для нового проекта с нуля или авто-скана.',
+    badge: '0 узлов',
+    previewNodes: 0,
+  },
+  {
+    id: 'demo',
+    title: 'Демо-граф CortexGraph',
+    description: 'Базовый граф возможностей CortexGraph: RRF, кривая забывания, MCP и Фаза сна.',
+    badge: '8 узлов',
+    previewNodes: 8,
+  },
+  {
+    id: 'roblox_gamedev',
+    title: 'Roblox / GameDev',
+    description: 'Серверная безопасность Luau, DataStore/ProfileService, ProcessReceipt, экономика и анти-эксплойт.',
+    badge: '6 узлов',
+    previewNodes: 6,
+  },
+  {
+    id: 'web_saas',
+    title: 'Web / SaaS & API',
+    description: 'Auth/RBAC, миграции БД и индексы, идемпотентность API, кэширование UI и наблюдаемость.',
+    badge: '5 узлов',
+    previewNodes: 5,
+  },
+  {
+    id: 'ai_automation',
+    title: 'AI / Automation',
+    description: 'Бюджет контекста агентов, политика tool-calling и ретраев, eval-гейты и гигиена памяти.',
+    badge: '5 узлов',
+    previewNodes: 5,
+  },
+  {
+    id: 'personal_knowledge',
+    title: 'Personal Knowledge',
+    description: 'Атомарные заметки Zettelkasten, хабы (MOC), журнал решений и интервальное повторение.',
+    badge: '5 узлов',
+    previewNodes: 5,
+  },
+];
 
 interface CommitNodeResult {
   node: MemoryNode;
@@ -120,6 +171,8 @@ class BrainStore {
   nodes = $state<MemoryNode[]>(this.previewSeed.nodes);
   edges = $state<MemoryEdge[]>(this.previewSeed.edges);
   selectedNodeId = $state<string | null>(this.previewSeed.nodes[0]?.id ?? null);
+  selectedNodeIds = $state<string[]>(this.previewSeed.nodes[0]?.id ? [this.previewSeed.nodes[0].id] : []);
+  multiSelectMode = $state<boolean>(false);
   highlightedNodeIds = $state<string[]>([]);
   highlightedEdgeKeys = $state<string[]>([]);
   contradictionNodeIds = $state<string[]>([]);
@@ -127,6 +180,7 @@ class BrainStore {
   pulses = $state<SynapsePulse[]>([]);
   layerFilter = $state<LayerFilter>('all');
   canvasSearch = $state<string>('');
+  recallFocus = $state<string>('');
   lastRecallTrace = $state<RecallTrace | null>(null);
   idleDaysSimulation = $state<number>(0);
   tokensSaved = $state<number>(0);
@@ -144,7 +198,12 @@ class BrainStore {
   lastCommitSummary = $state<string>('');
   cartridgeStatus = $state<string>('');
   cartridgeRegistry = $state<CartridgeRegistrySummary | null>(null);
+  cartridgeTemplates = $state<CartridgeTemplateInfo[]>(FALLBACK_TEMPLATES);
   mcpSummary = $state<McpInstallSummary | null>(null);
+  brainHealth = $state<BrainHealthReport | null>(null);
+  snapshots = $state<BrainSnapshotInfo[]>([]);
+  lastScanReport = $state<ProjectScanReport | null>(null);
+  isScanningProject = $state<boolean>(false);
   isSleeping = $state<boolean>(false);
   isBackendConnected = $state<boolean>(isTauriRuntime());
   linkingFromNodeId = $state<string | null>(null);
@@ -156,6 +215,7 @@ class BrainStore {
   focusTargetIds = $state<string[]>([]);
   showCartridgeModal = $state<boolean>(false);
   showMcpModal = $state<boolean>(false);
+  showHealthModal = $state<boolean>(false);
   showCommandPalette = $state<boolean>(false);
   showOnboarding = $state<boolean>(false);
   onboardingCompleted = $state<boolean>(false);
@@ -168,16 +228,53 @@ class BrainStore {
     return this.nodes.find((n) => n.id === this.selectedNodeId) ?? null;
   });
 
+  conflictNodeSet = $derived.by<Set<string>>(() => {
+    const set = new Set<string>(this.contradictionNodeIds);
+    for (const edge of this.edges) {
+      if (edge.relation === 'contradicts') {
+        set.add(edge.sourceId);
+        set.add(edge.targetId);
+      }
+    }
+    return set;
+  });
+
+  staleNodeSet = $derived.by<Set<string>>(() => {
+    const set = new Set<string>();
+    if (this.brainHealth) {
+      for (const entry of this.brainHealth.staleFiles) {
+        set.add(entry.nodeId);
+      }
+    }
+    return set;
+  });
+
   visibleNodes = $derived.by<MemoryNode[]>(() => {
-    if (this.layerFilter === 'all') return this.nodes;
-    return this.nodes.filter((n) => n.nodeType === this.layerFilter);
+    switch (this.layerFilter) {
+      case 'all':
+        return this.nodes;
+      case 'conflicts': {
+        const conflicts = this.conflictNodeSet;
+        return this.nodes.filter((n) => conflicts.has(n.id));
+      }
+      case 'at_risk':
+        return this.nodes.filter(
+          (n) => !n.pinned && n.nodeType !== 'core' && n.nodeType !== 'archive' && n.retention < AT_RISK_RETENTION_THRESHOLD
+        );
+      case 'stale': {
+        const stale = this.staleNodeSet;
+        return this.nodes.filter((n) => stale.has(n.id));
+      }
+      default:
+        return this.nodes.filter((n) => n.nodeType === this.layerFilter);
+    }
   });
 
   searchMatchedIds = $derived.by<string[]>(() => {
     const q = this.canvasSearch.trim().toLowerCase();
     if (!q) return [];
     return this.visibleNodes
-      .filter((n) => `${n.title} ${n.content}`.toLowerCase().includes(q))
+      .filter((n) => `${n.title} ${n.content} ${n.tags ?? ''} ${n.filePath ?? ''}`.toLowerCase().includes(q))
       .map((n) => n.id);
   });
 
@@ -187,15 +284,30 @@ class BrainStore {
   });
 
   layerCounts = $derived.by<Record<LayerFilter, number>>(() => {
+    const conflicts = this.conflictNodeSet;
+    const stale = this.staleNodeSet;
     const counts: Record<LayerFilter, number> = {
       all: this.nodes.length,
       core: 0,
       semantic: 0,
       episodic: 0,
       archive: 0,
+      conflicts: 0,
+      at_risk: 0,
+      stale: 0,
     };
     for (const node of this.nodes) {
       counts[node.nodeType] += 1;
+      if (conflicts.has(node.id)) counts.conflicts += 1;
+      if (
+        !node.pinned &&
+        node.nodeType !== 'core' &&
+        node.nodeType !== 'archive' &&
+        node.retention < AT_RISK_RETENTION_THRESHOLD
+      ) {
+        counts.at_risk += 1;
+      }
+      if (stale.has(node.id)) counts.stale += 1;
     }
     return counts;
   });
@@ -349,6 +461,7 @@ class BrainStore {
     this.canvasSearch = '';
     this.linkingFromNodeId = null;
     this.selectedNodeId = nextSelectedId;
+    this.selectedNodeIds = nextSelectedId ? [nextSelectedId] : [];
   }
 
   private applySnapshot(snapshot: GraphSnapshot): void {
@@ -376,6 +489,13 @@ class BrainStore {
       this.resetTransientUiState(this.nodes[0]?.id ?? null);
     } else if (!this.selectedNodeId || !this.nodes.some((n) => n.id === this.selectedNodeId)) {
       this.selectedNodeId = this.nodes[0]?.id ?? null;
+      this.selectedNodeIds = this.selectedNodeId ? [this.selectedNodeId] : [];
+    } else {
+      const validIds = new Set(this.nodes.map((n) => n.id));
+      this.selectedNodeIds = this.selectedNodeIds.filter((id) => validIds.has(id));
+      if (this.selectedNodeIds.length === 0 && this.selectedNodeId) {
+        this.selectedNodeIds = [this.selectedNodeId];
+      }
     }
   }
 
@@ -456,6 +576,8 @@ class BrainStore {
         this.refreshMcpStatus(),
         this.refreshCartridges(),
         this.loadOnboardingStatus(),
+        this.refreshBrainHealth(),
+        this.refreshCartridgeTemplates(),
       ]);
 
       await listen<SynapsePulsePayload>('synapse_pulse', (event) => {
@@ -560,7 +682,128 @@ class BrainStore {
   }
 
   selectNode(id: string | null): void {
+    if (id && this.multiSelectMode) {
+      this.toggleNodeSelection(id);
+      return;
+    }
     this.selectedNodeId = id;
+    this.selectedNodeIds = id ? [id] : [];
+  }
+
+  toggleNodeSelection(id: string): void {
+    if (this.selectedNodeIds.includes(id)) {
+      const next = this.selectedNodeIds.filter((item) => item !== id);
+      this.selectedNodeIds = next;
+      if (this.selectedNodeId === id) {
+        this.selectedNodeId = next[next.length - 1] ?? null;
+      }
+    } else {
+      this.selectedNodeIds = [...this.selectedNodeIds, id];
+      this.selectedNodeId = id;
+    }
+  }
+
+  setSelectedNodeIds(ids: string[]): void {
+    const valid = new Set(this.nodes.map((n) => n.id));
+    const unique = Array.from(new Set(ids)).filter((id) => valid.has(id));
+    this.selectedNodeIds = unique;
+    this.selectedNodeId = unique[unique.length - 1] ?? null;
+  }
+
+  selectAllVisible(): void {
+    this.setSelectedNodeIds(this.visibleNodes.map((n) => n.id));
+  }
+
+  clearMultiSelection(): void {
+    this.selectedNodeIds = [];
+    this.selectedNodeId = null;
+  }
+
+  setMultiSelectMode(enabled: boolean): void {
+    this.multiSelectMode = enabled;
+  }
+
+  async bulkUpdateSelected(nodeType?: NodeType, pinned?: boolean): Promise<void> {
+    if (this.selectedNodeIds.length === 0) return;
+    const ids = [...this.selectedNodeIds];
+
+    if (this.isBackendConnected) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const snapshot = await invoke<GraphSnapshot>('bulk_update_memory_nodes', {
+        nodeIds: ids,
+        nodeType: nodeType ?? null,
+        pinned: pinned ?? null,
+      });
+      this.applySnapshot(snapshot);
+      await this.refreshBrainHealth();
+      return;
+    }
+
+    const idSet = new Set(ids);
+    const now = Date.now();
+    this.nodes = this.nodes.map((n) => {
+      if (!idSet.has(n.id)) return n;
+      const nextPinned = pinned ?? n.pinned;
+      return {
+        ...n,
+        nodeType: nodeType ?? n.nodeType,
+        pinned: nextPinned,
+        retention: nextPinned ? 1.0 : n.retention,
+        updatedAt: now,
+      };
+    });
+  }
+
+  async bulkReinforceSelected(): Promise<void> {
+    if (this.selectedNodeIds.length === 0) return;
+    const ids = [...this.selectedNodeIds];
+
+    if (this.isBackendConnected) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('reinforce_memory', { nodeIds: ids, boost: 2.5 });
+      await this.refreshFromTauri();
+      await this.refreshBrainHealth();
+      this.emitPulsesForNodes(ids);
+      return;
+    }
+
+    const idSet = new Set(ids);
+    const now = Date.now();
+    this.nodes = this.nodes.map((n) =>
+      idSet.has(n.id)
+        ? {
+            ...n,
+            strength: Math.min(30, n.strength + 2.5),
+            retention: 1.0,
+            nodeType: n.nodeType === 'archive' ? 'semantic' : n.nodeType,
+            accessCount: n.accessCount + 1,
+            lastAccessedAt: now,
+            updatedAt: now,
+          }
+        : n
+    );
+    this.emitPulsesForNodes(ids);
+  }
+
+  async bulkDeleteSelected(): Promise<void> {
+    if (this.selectedNodeIds.length === 0) return;
+    const ids = [...this.selectedNodeIds];
+    const idSet = new Set(ids);
+
+    if (this.isBackendConnected) {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const snapshot = await invoke<GraphSnapshot>('bulk_delete_memory_nodes', { nodeIds: ids });
+      this.selectedNodeIds = [];
+      this.selectedNodeId = snapshot.nodes[0]?.id ?? null;
+      this.applySnapshot(snapshot);
+      await this.refreshBrainHealth();
+      return;
+    }
+
+    this.nodes = this.nodes.filter((n) => !idSet.has(n.id));
+    this.edges = this.edges.filter((e) => !idSet.has(e.sourceId) && !idSet.has(e.targetId));
+    this.selectedNodeIds = [];
+    this.selectedNodeId = this.nodes[0]?.id ?? null;
   }
 
   startCanvasLink(sourceId: string, relation: EdgeRelation = 'relates_to'): void {
@@ -818,6 +1061,7 @@ class BrainStore {
           query: cleaned,
           limit: 4,
           minRetention: 0.05,
+          focus: this.recallFocus.trim() || null,
         });
 
         await this.refreshFromTauri();
@@ -968,6 +1212,7 @@ class BrainStore {
         const { invoke } = await import('@tauri-apps/api/core');
         const report = await invoke<SleepReport>('run_sleep_consolidation');
         await this.refreshFromTauri();
+        await this.refreshBrainHealth();
         this.lastSleepAt = Date.now();
         this.lastSleepReport = report;
         return report;
@@ -1049,15 +1294,33 @@ class BrainStore {
       : 'Привязка папки снята';
   }
 
-  async createCartridge(name: string, seedStarter = false): Promise<void> {
+  async refreshCartridgeTemplates(): Promise<void> {
+    if (!this.isBackendConnected) {
+      this.cartridgeTemplates = FALLBACK_TEMPLATES;
+      return;
+    }
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      this.cartridgeTemplates = await invoke<CartridgeTemplateInfo[]>('list_cartridge_templates');
+    } catch {
+      this.cartridgeTemplates = FALLBACK_TEMPLATES;
+    }
+  }
+
+  async createCartridge(
+    name: string,
+    seedStarter = false,
+    templateId?: string
+  ): Promise<void> {
     if (!this.isBackendConnected) {
       const cleanName = name.trim() || 'project-brain';
       this.activeBrainName = cleanName.endsWith('.brain') ? cleanName : `${cleanName}.brain`;
-      this.nodes = [];
-      this.edges = [];
+      const useDemo = templateId === 'demo' || (!templateId && seedStarter);
+      this.nodes = useDemo ? createPreviewSeedData().nodes : [];
+      this.edges = useDemo ? createPreviewSeedData().edges : [];
       this.tokensSaved = 0;
       this.recallsCount = 0;
-      this.resetTransientUiState(null);
+      this.resetTransientUiState(this.nodes[0]?.id ?? null);
       this.cartridgeStatus = `Создан картридж: ${this.activeBrainName}`;
       return;
     }
@@ -1065,10 +1328,11 @@ class BrainStore {
     const snapshot = await invoke<GraphSnapshot>('create_brain_cartridge', {
       name,
       seedStarter,
+      templateId: templateId ?? null,
     });
     this.resetTransientUiState(snapshot.nodes[0]?.id ?? null);
     this.applySnapshot(snapshot);
-    await this.refreshCartridges();
+    await Promise.all([this.refreshCartridges(), this.refreshBrainHealth()]);
     this.cartridgeStatus = `Создан картридж: ${this.activeBrainName}`;
   }
 
@@ -1078,8 +1342,115 @@ class BrainStore {
     const snapshot = await invoke<GraphSnapshot>('switch_brain_cartridge', { path });
     this.resetTransientUiState(snapshot.nodes[0]?.id ?? null);
     this.applySnapshot(snapshot);
-    await this.refreshCartridges();
+    await Promise.all([this.refreshCartridges(), this.refreshBrainHealth()]);
     this.cartridgeStatus = `Активен: ${this.activeBrainName}`;
+  }
+
+  async refreshBrainHealth(): Promise<void> {
+    if (!this.isBackendConnected) {
+      const active = this.nodes.filter((n) => n.nodeType !== 'archive').length;
+      const archived = this.nodes.filter((n) => n.nodeType === 'archive').length;
+      const pinned = this.nodes.filter((n) => n.pinned).length;
+      const atRisk = this.nodes.filter(
+        (n) => !n.pinned && n.nodeType !== 'core' && n.nodeType !== 'archive' && n.retention < AT_RISK_RETENTION_THRESHOLD
+      ).length;
+      const avg =
+        this.nodes.length > 0
+          ? this.nodes.reduce((acc, n) => acc + n.retention, 0) / this.nodes.length
+          : 0;
+      this.brainHealth = {
+        totalNodes: this.nodes.length,
+        activeNodes: active,
+        archivedNodes: archived,
+        pinnedNodes: pinned,
+        atRiskNodes: atRisk,
+        contradictionEdges: this.edges.filter((e) => e.relation === 'contradicts').length,
+        contradictionNodes: this.conflictNodeSet.size,
+        groundedNodes: this.nodes.filter((n) => Boolean(n.filePath)).length,
+        staleFilesCount: 0,
+        missingFilesCount: 0,
+        staleFiles: [],
+        tokensSaved: this.tokensSaved,
+        recallsCount: this.recallsCount,
+        avgRetention: avg,
+        snapshotsCount: this.snapshots.length,
+        projectPath: this.cartridgeRegistry?.activeProjectPath ?? null,
+      };
+      return;
+    }
+    const { invoke } = await import('@tauri-apps/api/core');
+    const [health, snaps] = await Promise.all([
+      invoke<BrainHealthReport>('get_brain_health'),
+      invoke<BrainSnapshotInfo[]>('list_brain_snapshots'),
+    ]);
+    this.brainHealth = health;
+    this.snapshots = snaps;
+  }
+
+  async verifyNodeFile(nodeId: string): Promise<void> {
+    if (!this.isBackendConnected) return;
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke<MemoryNode>('verify_node_file', { nodeId });
+    await Promise.all([this.refreshFromTauri(), this.refreshBrainHealth()]);
+  }
+
+  async createSnapshot(reason = 'manual'): Promise<BrainSnapshotInfo | null> {
+    if (!this.isBackendConnected) return null;
+    const { invoke } = await import('@tauri-apps/api/core');
+    const created = await invoke<BrainSnapshotInfo>('create_brain_snapshot', { reason });
+    await this.refreshBrainHealth();
+    this.cartridgeStatus = `Создан снимок (${created.nodeCount} узл.)`;
+    return created;
+  }
+
+  async restoreSnapshot(snapshotPath: string): Promise<void> {
+    if (!this.isBackendConnected) return;
+    const { invoke } = await import('@tauri-apps/api/core');
+    const res = await invoke<RestoreSnapshotResult>('restore_brain_snapshot', { snapshotPath });
+    this.resetTransientUiState(res.snapshot.nodes[0]?.id ?? null);
+    this.applySnapshot(res.snapshot);
+    await Promise.all([this.refreshCartridges(), this.refreshBrainHealth()]);
+    this.cartridgeStatus = `Откат к снимку (${res.restoredSnapshot.nodeCount} узл.)`;
+  }
+
+  async scanProjectStructure(folderPath?: string): Promise<ProjectScanReport | null> {
+    if (!this.isBackendConnected) {
+      this.cartridgeStatus = 'Сканер проекта доступен в Tauri-приложении';
+      return null;
+    }
+    let resolvedFolder = folderPath?.trim() || '';
+    if (!resolvedFolder) {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: this.cartridgeRegistry?.activeProjectPath ?? undefined,
+        title: 'Выберите корень проекта для создания паспорта в CortexGraph',
+      });
+      if (!selected || Array.isArray(selected)) return null;
+      resolvedFolder = selected;
+    }
+
+    this.isScanningProject = true;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const report = await invoke<ProjectScanReport>('scan_project_structure', {
+        folderPath: resolvedFolder,
+        commitToBrain: true,
+      });
+      this.lastScanReport = report;
+      await Promise.all([
+        this.refreshFromTauri(),
+        this.refreshCartridges(),
+        this.refreshBrainHealth(),
+      ]);
+      const touched = report.committedNodeIds.length + report.updatedNodeIds.length;
+      this.cartridgeStatus = `Паспорт проекта: ${report.projectName} (узлов: ${touched})`;
+      this.requestCameraReset();
+      return report;
+    } finally {
+      this.isScanningProject = false;
+    }
   }
 
   async resetActiveBrain(seedStarter = false): Promise<void> {
@@ -1158,6 +1529,15 @@ class BrainStore {
 
   closeMcpModal(): void {
     this.showMcpModal = false;
+  }
+
+  openHealthModal(): void {
+    this.showHealthModal = true;
+    void this.refreshBrainHealth();
+  }
+
+  closeHealthModal(): void {
+    this.showHealthModal = false;
   }
 
   toggleCommandPalette(force?: boolean): void {

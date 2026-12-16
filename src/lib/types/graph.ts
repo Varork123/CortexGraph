@@ -1,6 +1,6 @@
 export type NodeType = 'core' | 'semantic' | 'episodic' | 'archive';
 
-export type LayerFilter = 'all' | NodeType;
+export type LayerFilter = 'all' | NodeType | 'conflicts' | 'at_risk' | 'stale';
 
 export type EdgeRelation =
   | 'relates_to'
@@ -23,6 +23,11 @@ export interface MemoryNode {
   createdAt: number;
   lastAccessedAt: number;
   updatedAt: number;
+  filePath?: string | null;
+  fileHash?: string | null;
+  sourceKind?: string;
+  confidence?: number;
+  tags?: string;
 }
 
 export interface MemoryEdge {
@@ -107,6 +112,8 @@ export interface SleepReport {
   relinkedEdges: number;
   tokensSavedEstimate: number;
   durationMs: number;
+  snapshotId?: string | null;
+  snapshotPath?: string | null;
 }
 
 export interface RecallTraceHit {
@@ -144,6 +151,7 @@ export interface RecallResult {
     node: MemoryNode;
     score: number;
     hop: number;
+    staleStatus?: string | null;
   }>;
 }
 
@@ -154,6 +162,10 @@ export interface CreateNodeInput {
   pinned?: boolean;
   linkToId?: string;
   relation?: EdgeRelation;
+  filePath?: string;
+  tags?: string;
+  sourceKind?: string;
+  confidence?: number;
 }
 
 export interface UpdateNodeInput {
@@ -161,6 +173,8 @@ export interface UpdateNodeInput {
   content?: string;
   nodeType?: NodeType;
   pinned?: boolean;
+  filePath?: string;
+  tags?: string;
 }
 
 export interface GraphSnapshot {
@@ -234,4 +248,84 @@ export interface ObsidianImportResult {
 
 export interface UiPreferences {
   onboardingCompleted: boolean;
+}
+
+export interface StaleFileEntry {
+  nodeId: string;
+  nodeTitle: string;
+  nodeType: NodeType;
+  filePath: string;
+  status: 'stale' | 'missing' | string;
+  storedHash?: string | null;
+  currentHash?: string | null;
+}
+
+export interface BrainHealthReport {
+  totalNodes: number;
+  activeNodes: number;
+  archivedNodes: number;
+  pinnedNodes: number;
+  atRiskNodes: number;
+  contradictionEdges: number;
+  contradictionNodes: number;
+  groundedNodes: number;
+  staleFilesCount: number;
+  missingFilesCount: number;
+  staleFiles: StaleFileEntry[];
+  tokensSaved: number;
+  recallsCount: number;
+  avgRetention: number;
+  snapshotsCount: number;
+  projectPath?: string | null;
+}
+
+export interface BrainSnapshotInfo {
+  id: string;
+  path: string;
+  brainName: string;
+  reason: string;
+  createdAt: number;
+  sizeBytes: number;
+  nodeCount: number;
+}
+
+export interface RestoreSnapshotResult {
+  restoredSnapshot: BrainSnapshotInfo;
+  snapshot: GraphSnapshot;
+}
+
+export interface LanguageStat {
+  language: string;
+  files: number;
+}
+
+export interface ProjectZoneSummary {
+  path: string;
+  role: string;
+  fileCount: number;
+  primaryLanguage: string;
+  sampleFile?: string | null;
+}
+
+export interface ProjectScanReport {
+  projectName: string;
+  rootPath: string;
+  languages: LanguageStat[];
+  frameworks: string[];
+  manifests: string[];
+  entryPoints: string[];
+  keyZones: ProjectZoneSummary[];
+  totalFilesScanned: number;
+  ignoredDirsSkipped: number;
+  committedNodeIds: string[];
+  updatedNodeIds: string[];
+  passportMarkdown: string;
+}
+
+export interface CartridgeTemplateInfo {
+  id: string;
+  title: string;
+  description: string;
+  badge: string;
+  previewNodes: number;
 }

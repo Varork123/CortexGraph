@@ -11,7 +11,8 @@ use crate::db::queries::{
     estimate_tokens, load_all_edges_conn, load_all_nodes_conn, EdgeRelation, MemoryEdgeRecord,
     NodeType,
 };
-use crate::db::{BrainDatabase, DbError};
+use crate::db::snapshots::{create_snapshot_in_dir, default_snapshots_dir_for_brain};
+use crate::db::{map_sqlite_error, BrainDatabase, DbError};
 
 const DUPLICATE_COSINE_THRESHOLD: f32 = 0.90;
 const EDGE_DECAY_FACTOR: f64 = 0.94;
@@ -29,6 +30,10 @@ pub struct SleepConsolidationReport {
     pub relinked_edges: u32,
     pub tokens_saved_estimate: u64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub snapshot_path: Option<String>,
 }
 
 /// Runs background memory consolidation ("Sleep Phase"):
@@ -41,7 +46,30 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
     let started = Instant::now();
     let now = Utc::now().timestamp_millis();
 
-    let all_nodes = db.with_conn(|conn| load_all_nodes_conn(conn))?;
+    let mut snapshot_id: Option<String> = None;
+    let mut snapshot_path: Option<String> = None;
+    if let Some(snap_dir) = default_snapshots_dir_for_brain(db.path()) {
+        if db.path().exists() {
+            let info = create_snapshot_in_dir(db, &snap_dir, "auto-sleep")?;
+            snapshot_id = Some(info.id);
+            snapshot_path = Some(info.path);
+        }
+    }
+
+    let (all_nodes, all_edges_initial) = db.with_conn(|conn| {
+        let nodes = load_all_nodes_conn(conn)?;
+        let edges = load_all_edges_conn(conn)?;
+        Ok((nodes, edges))
+    })?;
+
+    // Never merge nodes that participate in a `contradicts` relation
+    let mut contradiction_pairs: HashSet<(String, String)> = HashSet::new();
+    for edge in &all_edges_initial {
+        if edge.relation == EdgeRelation::Contradicts {
+            contradiction_pairs.insert((edge.source_id.clone(), edge.target_id.clone()));
+            contradiction_pairs.insert((edge.target_id.clone(), edge.source_id.clone()));
+        }
+    }
 
     let mut embeddings: Vec<(String, Vec<f32>)> = Vec::with_capacity(all_nodes.len());
     for node in &all_nodes {
@@ -76,6 +104,7 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
                 || b.node_type == NodeType::Core
                 || b.node_type == NodeType::Archive
                 || removed_ids.contains(&b.id)
+                || contradiction_pairs.contains(&(a.id.clone(), b.id.clone()))
             {
                 continue;
             }
@@ -137,34 +166,30 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
         }
     }
 
-    db.with_conn(|conn| {
-        let tx = conn
-            .transaction()
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
+    db.with_write_tx(|tx| {
         // 1. Update merged survivor content & embeddings
         for (survivor_id, merged_content, tokens, vec_blob) in &survivor_updates {
             tx.execute(
                 "UPDATE nodes SET content = ?2, token_estimate = ?3, strength = MIN(30.0, strength + 1.5), updated_at = ?4 WHERE id = ?1",
                 params![survivor_id, merged_content, *tokens as i64, now],
             )
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_error)?;
 
             tx.execute(
                 "DELETE FROM vec_nodes WHERE node_id = ?1",
                 params![survivor_id],
             )
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_error)?;
             tx.execute(
                 "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
                 params![survivor_id, vec_blob],
             )
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_sqlite_error)?;
         }
 
         // 2. Transfer and combine incoming/outgoing synapses onto survivors (averaging/boosting weights)
         if !duplicate_map.is_empty() {
-            let all_edges = load_all_edges_conn(&tx)?;
+            let all_edges = load_all_edges_conn(tx)?;
             let mut combined: HashMap<(String, String, &'static str), MemoryEdgeRecord> =
                 HashMap::new();
 
@@ -214,7 +239,7 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
             }
 
             tx.execute("DELETE FROM edges", [])
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                .map_err(map_sqlite_error)?;
 
             for edge in combined.into_values() {
                 tx.execute(
@@ -231,20 +256,31 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
                         edge.last_fired_at
                     ],
                 )
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                .map_err(map_sqlite_error)?;
             }
 
-            for dup_id in duplicate_map.keys() {
+            // Preserve revision provenance before deleting duplicate node rows (ON DELETE CASCADE)
+            for (dup_id, survivor_id) in &duplicate_map {
+                tx.execute(
+                    "UPDATE node_revisions SET node_id = ?2 WHERE node_id = ?1 AND superseded_by_id != ?2",
+                    params![dup_id, survivor_id],
+                )
+                .map_err(map_sqlite_error)?;
+                tx.execute(
+                    "UPDATE node_revisions SET superseded_by_id = ?2 WHERE superseded_by_id = ?1 AND node_id != ?2",
+                    params![dup_id, survivor_id],
+                )
+                .map_err(map_sqlite_error)?;
                 tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![dup_id])
-                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                    .map_err(map_sqlite_error)?;
                 tx.execute("DELETE FROM nodes WHERE id = ?1", params![dup_id])
-                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                    .map_err(map_sqlite_error)?;
                 merged_duplicates += 1;
             }
         }
 
         // 3. Archive weak unpinned nodes
-        let current_nodes = load_all_nodes_conn(&tx)?;
+        let current_nodes = load_all_nodes_conn(tx)?;
         for node in current_nodes {
             if !node.pinned
                 && node.node_type != NodeType::Core
@@ -255,14 +291,14 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
                     "UPDATE nodes SET node_type = 'archive', updated_at = ?2 WHERE id = ?1",
                     params![node.id, now],
                 )
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                .map_err(map_sqlite_error)?;
                 archived_nodes += 1;
                 tokens_saved_estimate += node.token_estimate;
             }
         }
 
         // 4. Decay & prune stale edges (skipping contradictions and recently fired synapses)
-        let current_edges = load_all_edges_conn(&tx)?;
+        let current_edges = load_all_edges_conn(tx)?;
         for edge in current_edges {
             if edge.relation == EdgeRelation::Contradicts {
                 // Keep contradiction provenance intact, only gentle decay
@@ -278,7 +314,7 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
                     "DELETE FROM edges WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
                     params![edge.source_id, edge.target_id, edge.relation.as_str()],
                 )
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                .map_err(map_sqlite_error)?;
                 pruned_edges += 1;
                 decayed_edges += 1;
             } else if next_weight < edge.weight {
@@ -291,12 +327,11 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
                         next_weight
                     ],
                 )
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                .map_err(map_sqlite_error)?;
                 decayed_edges += 1;
             }
         }
 
-        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
         Ok(())
     })?;
 
@@ -308,6 +343,8 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
         relinked_edges,
         tokens_saved_estimate,
         duration_ms: started.elapsed().as_millis().max(1) as u64,
+        snapshot_id,
+        snapshot_path,
     })
 }
 

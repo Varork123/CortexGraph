@@ -105,13 +105,9 @@ pub fn save_registry(
     registry: &CartridgeRegistry,
 ) -> Result<(), DbError> {
     let reg_path = registry_file_path(app_data_dir);
-    if let Some(parent) = reg_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| DbError::QueryFailed(err.to_string()))?;
-    }
     let json = serde_json::to_string_pretty(registry)
         .map_err(|err| DbError::QueryFailed(err.to_string()))?;
-    std::fs::write(&reg_path, format!("{json}\n"))
+    super::atomic_write_string(&reg_path, &format!("{json}\n"))
         .map_err(|err| DbError::QueryFailed(err.to_string()))?;
     Ok(())
 }

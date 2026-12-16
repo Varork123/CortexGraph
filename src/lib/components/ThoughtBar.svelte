@@ -81,9 +81,9 @@
             bind:value={newType}
             class="rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-cyan-400"
           >
-            <option value="core">core</option>
-            <option value="semantic">semantic</option>
-            <option value="episodic">episodic</option>
+            <option value="core">Ядро (core)</option>
+            <option value="semantic">Семантика (semantic)</option>
+            <option value="episodic">Эпизоды (episodic)</option>
           </select>
         </div>
         <textarea
@@ -206,6 +206,13 @@
         bind:value={query}
         placeholder="Проверить ассоциацию (напр. sqlite, onnx, mcp, забывания)..."
         class="min-w-0 flex-1 bg-transparent px-3 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 outline-none"
+      />
+      <input
+        type="text"
+        bind:value={brainStore.recallFocus}
+        placeholder="Фокус (теги)"
+        title="Рабочий фокус / теги задачи (напр. auth,db) для буста релевантных нейронов"
+        class="hidden w-28 rounded-lg border border-slate-800 bg-[#06080d]/80 px-2 py-1 text-[11px] text-cyan-200 placeholder:text-slate-500 outline-none focus:border-cyan-500/60 sm:block"
       />
       {#if query.length > 0}
         <button

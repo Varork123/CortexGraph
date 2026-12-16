@@ -13,6 +13,8 @@ import type {
   MemoryNode,
   NodeRevisionRecord,
   NodeType,
+  ObsidianImportReport,
+  ObsidianImportResult,
   RecallResult,
   RecallTrace,
   RecallTraceEdge,
@@ -124,9 +126,9 @@ class BrainStore {
   canvasSearch = $state<string>('');
   lastRecallTrace = $state<RecallTrace | null>(null);
   idleDaysSimulation = $state<number>(0);
-  tokensSaved = $state<number>(isTauriRuntime() ? 0 : 14_820);
-  recallsCount = $state<number>(isTauriRuntime() ? 0 : 37);
-  ramUsageMb = $state<number>(18.4);
+  tokensSaved = $state<number>(0);
+  recallsCount = $state<number>(0);
+  ramUsageMb = $state<number>(0);
   activeBrainName = $state<string>('default.brain');
   activeBrainPath = $state<string>('');
   lastSleepAt = $state<number | null>(null);
@@ -142,6 +144,11 @@ class BrainStore {
   linkingRelation = $state<EdgeRelation>('relates_to');
   addFormRequestNonce = $state<number>(0);
   addFormPreferLinked = $state<boolean>(false);
+  cameraResetNonce = $state<number>(0);
+  showCartridgeModal = $state<boolean>(false);
+  showMcpModal = $state<boolean>(false);
+  showCommandPalette = $state<boolean>(false);
+  lastObsidianImportReport = $state<ObsidianImportReport | null>(null);
   agentActivity = $state<AgentActivityEvent | null>(null);
   agentActivityLog = $state<AgentActivityEvent[]>([]);
 
@@ -948,6 +955,68 @@ class BrainStore {
     this.applySnapshot(snapshot);
     await this.refreshCartridges();
     this.cartridgeStatus = `Загружен картридж: ${this.activeBrainName}`;
+  }
+
+  requestCameraReset(): void {
+    this.cameraResetNonce += 1;
+  }
+
+  openCartridgesModal(): void {
+    this.showCartridgeModal = true;
+  }
+
+  closeCartridgesModal(): void {
+    this.showCartridgeModal = false;
+  }
+
+  openMcpModal(): void {
+    this.showMcpModal = true;
+  }
+
+  closeMcpModal(): void {
+    this.showMcpModal = false;
+  }
+
+  toggleCommandPalette(force?: boolean): void {
+    this.showCommandPalette = force ?? !this.showCommandPalette;
+  }
+
+  resolveWikilink(target: string): MemoryNode | null {
+    const clean = target.split('|')[0]?.split('#')[0]?.trim().toLowerCase() ?? '';
+    if (!clean) return null;
+    const baseName = clean.split('/').pop() ?? clean;
+    return (
+      this.nodes.find((n) => n.id.toLowerCase() === clean) ??
+      this.nodes.find((n) => n.title.trim().toLowerCase() === clean) ??
+      this.nodes.find((n) => n.title.trim().toLowerCase() === baseName) ??
+      this.nodes.find((n) => n.title.trim().toLowerCase().includes(baseName)) ??
+      null
+    );
+  }
+
+  async importObsidianVault(): Promise<ObsidianImportReport | null> {
+    if (!this.isBackendConnected) {
+      this.cartridgeStatus = 'Импорт Obsidian доступен в Tauri-приложении';
+      return null;
+    }
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: 'Выберите папку Obsidian Vault (.md) для импорта',
+    });
+    if (!selected || Array.isArray(selected)) return null;
+
+    const result = await invoke<ObsidianImportResult>('import_obsidian_vault', {
+      folderPath: selected,
+    });
+    this.applySnapshot(result.snapshot);
+    this.lastObsidianImportReport = result.report;
+    await this.refreshCartridges();
+    this.cartridgeStatus = `Импортировано ${result.report.importedNodes} заметок, создано ${result.report.createdLinks} связей`;
+    this.requestCameraReset();
+    return result.report;
   }
 
   pruneExpiredPulses(now: number): void {

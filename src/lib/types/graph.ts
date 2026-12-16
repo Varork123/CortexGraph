@@ -218,3 +218,16 @@ export interface CartridgeRegistrySummary {
   cartridgesDir: string;
   cartridges: CartridgeProfileInfo[];
 }
+
+export interface ObsidianImportReport {
+  importedNodes: number;
+  skippedNodes: number;
+  createdLinks: number;
+  totalFiles: number;
+  durationMs: number;
+}
+
+export interface ObsidianImportResult {
+  report: ObsidianImportReport;
+  snapshot: GraphSnapshot;
+}

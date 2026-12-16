@@ -1,6 +1,7 @@
 <script lang="ts">
   import { brainStore } from '../stores/brainStore.svelte';
   import type { EdgeRelation, NodeRevisionRecord, NodeType } from '../types/graph';
+  import { renderNoteMarkdown } from '../utils/markdown';
 
   const NODE_TYPES: NodeType[] = ['core', 'semantic', 'episodic', 'archive'];
   const RELATIONS: EdgeRelation[] = [
@@ -15,8 +16,10 @@
   let linkTargetId = $state('');
   let linkRelation = $state<EdgeRelation>('relates_to');
   let revisions = $state<NodeRevisionRecord[]>([]);
+  let viewMode = $state<'read' | 'edit'>('read');
 
   const node = $derived(brainStore.selectedNode);
+  const renderedMarkdown = $derived(node ? renderNoteMarkdown(node.content) : '');
 
   $effect(() => {
     const currentId = node?.id;
@@ -71,6 +74,23 @@
     void brainStore.linkNodes(node.id, linkTargetId, linkRelation);
     linkTargetId = '';
   }
+
+  function handleMarkdownClick(event: MouseEvent): void {
+    const targetEl = event.target as HTMLElement | null;
+    const wikiBtn = targetEl?.closest<HTMLElement>('[data-wikilink]');
+    if (!wikiBtn) return;
+    const rawTarget = wikiBtn.dataset.wikilink;
+    if (!rawTarget) return;
+    const resolved = brainStore.resolveWikilink(rawTarget);
+    if (resolved) {
+      if (brainStore.layerFilter !== 'all' && brainStore.layerFilter !== resolved.nodeType) {
+        brainStore.setLayerFilter('all');
+      }
+      brainStore.selectNode(resolved.id);
+    } else {
+      brainStore.setCanvasSearch(rawTarget);
+    }
+  }
 </script>
 
 <aside
@@ -82,55 +102,96 @@
         <p class="text-[11px] font-medium tracking-wider text-cyan-400 uppercase">Инспектор нейрона</p>
         <p class="font-mono text-[11px] text-slate-400">{node.id}</p>
       </div>
-      <button
-        type="button"
-        onclick={() => brainStore.selectNode(null)}
-        class="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
-      >
-        Закрыть
-      </button>
+      <div class="flex items-center gap-1.5">
+        <div class="flex rounded-lg border border-slate-800 bg-[#06080d] p-0.5 text-[10px]">
+          <button
+            type="button"
+            onclick={() => (viewMode = 'read')}
+            class="rounded-md px-2 py-0.5 font-medium transition {viewMode === 'read'
+              ? 'bg-cyan-500/20 text-cyan-200'
+              : 'text-slate-400 hover:text-slate-200'}"
+          >
+            Read
+          </button>
+          <button
+            type="button"
+            onclick={() => (viewMode = 'edit')}
+            class="rounded-md px-2 py-0.5 font-medium transition {viewMode === 'edit'
+              ? 'bg-cyan-500/20 text-cyan-200'
+              : 'text-slate-400 hover:text-slate-200'}"
+          >
+            Edit
+          </button>
+        </div>
+        <button
+          type="button"
+          onclick={() => brainStore.selectNode(null)}
+          class="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+        >
+          Закрыть
+        </button>
+      </div>
     </div>
 
     <div class="flex-1 space-y-4 overflow-y-auto p-4">
-      <label class="block space-y-1">
-        <span class="text-xs font-medium text-slate-300">Заголовок</span>
-        <input
-          type="text"
-          value={node.title}
-          oninput={(e) => brainStore.updateNode(node.id, { title: e.currentTarget.value })}
-          class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-3 py-1.5 text-sm text-slate-100 outline-none focus:border-cyan-400"
-        />
-      </label>
-
-      <div class="grid grid-cols-2 gap-3">
+      {#if viewMode === 'read'}
+        <div class="space-y-2">
+          <div class="flex items-start justify-between gap-2">
+            <h2 class="text-sm font-semibold leading-snug text-slate-50">{node.title}</h2>
+            <span
+              class="shrink-0 rounded-md px-2 py-0.5 font-mono text-[10px] uppercase {node.nodeType === 'core'
+                ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
+                : node.nodeType === 'semantic'
+                  ? 'bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/30'
+                  : node.nodeType === 'episodic'
+                    ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400'}"
+            >
+              {node.nodeType}{node.pinned ? ' · pinned' : ''}
+            </span>
+          </div>
+        </div>
+      {:else}
         <label class="block space-y-1">
-          <span class="text-xs font-medium text-slate-300">Тип узла</span>
-          <select
-            value={node.nodeType}
-            onchange={(e) =>
-              brainStore.updateNode(node.id, { nodeType: e.currentTarget.value as NodeType })}
-            class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1.5 text-sm text-slate-100 outline-none focus:border-cyan-400"
-          >
-            {#each NODE_TYPES as typeOption}
-              <option value={typeOption}>{typeOption}</option>
-            {/each}
-          </select>
+          <span class="text-xs font-medium text-slate-300">Заголовок</span>
+          <input
+            type="text"
+            value={node.title}
+            oninput={(e) => brainStore.updateNode(node.id, { title: e.currentTarget.value })}
+            class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-3 py-1.5 text-sm text-slate-100 outline-none focus:border-cyan-400"
+          />
         </label>
 
-        <div class="flex flex-col justify-end">
-          <label
-            class="flex cursor-pointer items-center justify-between rounded-lg border border-slate-700/80 bg-[#06080d] px-3 py-1.5 text-xs text-slate-200"
-          >
-            <span>Pinned</span>
-            <input
-              type="checkbox"
-              checked={node.pinned}
-              onchange={(e) => brainStore.updateNode(node.id, { pinned: e.currentTarget.checked })}
-              class="h-4 w-4 accent-cyan-400"
-            />
+        <div class="grid grid-cols-2 gap-3">
+          <label class="block space-y-1">
+            <span class="text-xs font-medium text-slate-300">Тип узла</span>
+            <select
+              value={node.nodeType}
+              onchange={(e) =>
+                brainStore.updateNode(node.id, { nodeType: e.currentTarget.value as NodeType })}
+              class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1.5 text-sm text-slate-100 outline-none focus:border-cyan-400"
+            >
+              {#each NODE_TYPES as typeOption}
+                <option value={typeOption}>{typeOption}</option>
+              {/each}
+            </select>
           </label>
+
+          <div class="flex flex-col justify-end">
+            <label
+              class="flex cursor-pointer items-center justify-between rounded-lg border border-slate-700/80 bg-[#06080d] px-3 py-1.5 text-xs text-slate-200"
+            >
+              <span>Pinned</span>
+              <input
+                type="checkbox"
+                checked={node.pinned}
+                onchange={(e) => brainStore.updateNode(node.id, { pinned: e.currentTarget.checked })}
+                class="h-4 w-4 accent-cyan-400"
+              />
+            </label>
+          </div>
         </div>
-      </div>
+      {/if}
 
       <!-- Retention & Plasticity metrics -->
       <div class="rounded-xl border border-slate-800 bg-[#06080d]/80 p-3 space-y-2">
@@ -151,15 +212,39 @@
         </div>
       </div>
 
-      <label class="block space-y-1">
-        <span class="text-xs font-medium text-slate-300">Содержимое памяти (Markdown)</span>
-        <textarea
-          rows={6}
-          value={node.content}
-          oninput={(e) => brainStore.updateNode(node.id, { content: e.currentTarget.value })}
-          class="w-full resize-y rounded-lg border border-slate-700/80 bg-[#06080d] p-3 text-xs leading-relaxed text-slate-200 outline-none focus:border-cyan-400"
-        ></textarea>
-      </label>
+      {#if viewMode === 'read'}
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-300">Заметка (Markdown)</span>
+            <button
+              type="button"
+              onclick={() => (viewMode = 'edit')}
+              class="text-[10px] text-cyan-400 hover:text-cyan-200"
+            >
+              Редактировать
+            </button>
+          </div>
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            onclick={handleMarkdownClick}
+            ondblclick={() => (viewMode = 'edit')}
+            class="rounded-xl border border-slate-800/90 bg-[#06080d]/85 p-3 leading-relaxed"
+          >
+            {@html renderedMarkdown}
+          </div>
+        </div>
+      {:else}
+        <label class="block space-y-1">
+          <span class="text-xs font-medium text-slate-300">Содержимое памяти (Markdown)</span>
+          <textarea
+            rows={8}
+            value={node.content}
+            oninput={(e) => brainStore.updateNode(node.id, { content: e.currentTarget.value })}
+            class="w-full resize-y rounded-lg border border-slate-700/80 bg-[#06080d] p-3 font-mono text-xs leading-relaxed text-slate-200 outline-none focus:border-cyan-400"
+          ></textarea>
+        </label>
+      {/if}
 
       <!-- Synapses -->
       <div class="space-y-2">

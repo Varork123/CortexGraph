@@ -13,8 +13,8 @@
 ## 2. Технологический стек
 | Слой | Технологии | Назначение |
 | :--- | :--- | :--- |
-| **Desktop Shell** | Tauri v2 (Rust) | Нативное окно (`1360×840`, фон `#06080d`), 21 Tauri-команда, IPC-сервер, управление жизненным циклом и событиями |
-| **Frontend UI** | Svelte 5 (Runes) + TypeScript + Tailwind CSS v4 | Интерактивный 60 FPS Canvas-граф, инспектор нейронов и ревизий, панель поиска, ROI HUD, модальные окна картриджей и MCP |
+| **Desktop Shell** | Tauri v2 (Rust) | Нативное окно (`1360×840`, фон `#06080d`), 24 Tauri-команды, честный замер RSS/Working Set RAM процесса через API ОС, IPC-сервер, управление жизненным циклом и событиями |
+| **Frontend UI** | Svelte 5 (Runes) + TypeScript + Tailwind CSS v4 | Интерактивный Canvas-граф с zoom/pan и «спящей физикой», инспектор нейронов с режимами `Read / Edit` и кликабельными `[[ссылками]]`, командная палитра `Ctrl+K`, ROI HUD, модалки картриджей (вкл. импорт Obsidian) и MCP |
 | **Хранилище (`.brain`)** | SQLite + `sqlite-vec` + `FTS5` | Единый переносимый файл памяти в режиме `WAL` с графом синапсов, векторным индексом, полнотекстовым поиском и историей ревизий |
 | **Эмбеддинги** | Локальный CPU `LocalEmbedder` (384-dim feature hashing) | Оффлайн-векторизация текста (словесные токены + символьные 3-граммы с FNV-1a проекцией и L2-нормализацией) без загрузки внешних весов |
 | **Agent Integration** | Встроенный MCP JSON-RPC 2.0 сервер (`--mcp-stdio`) + Local IPC | Headless-интеграция с IDE/CLI-агентами и синхронизация в реальном времени с открытым GUI через Named Pipe / Unix Socket и WAL-монитор |
@@ -34,38 +34,42 @@ cortexgraph/
 ├── src/                              # Фронтенд (Svelte 5 + TypeScript + Tailwind CSS v4)
 │   ├── lib/
 │   │   ├── components/
-│   │   │   ├── NeuralCanvas.svelte   # 60 FPS силовой граф, фильтры слоев, подсветка и Recall trace
-│   │   │   ├── NodeInspector.svelte  # Markdown-редактор нейрона, синапсы и история node_revisions
+│   │   │   ├── CommandPalette.svelte # Командная палитра (Ctrl+K) для поиска и команд
+│   │   │   ├── NeuralCanvas.svelte   # Силовой граф с zoom/pan, спящей физикой и Recall trace
+│   │   │   ├── NodeInspector.svelte  # Read/Edit Markdown-инспектор, [[ссылки]], синапсы и node_revisions
 │   │   │   ├── ThoughtBar.svelte     # Поиск ассоциаций и быстрое создание нейронов
-│   │   │   ├── RoiHud.svelte         # HUD сэкономленных токенов, ползунок простоя, «Фаза сна», модалки
-│   │   │   ├── CartridgeModal.svelte # Управление профилями .brain, создание, сброс, VACUUM INTO
+│   │   │   ├── RoiHud.svelte         # HUD реальной RAM, экономии токенов, Ctrl+K, «Фаза сна»
+│   │   │   ├── CartridgeModal.svelte # Профили .brain, односторонний импорт Obsidian (.md), VACUUM INTO
 │   │   │   └── McpModal.svelte       # Авто-установщик MCP-конфига и копирование JSON-сниппетов
 │   │   ├── stores/
 │   │   │   └── brainStore.svelte.ts  # Svelte 5 Runes стор, вызовы Tauri invoke и подписки на события
-│   │   └── types/
-│   │       └── graph.ts              # Строгие TypeScript-контракты узлов, синапсов, ревизий и картриджей
+│   │   ├── types/
+│   │   │   └── graph.ts              # Строгие TypeScript-контракты узлов, синапсов, ревизий и картриджей
+│   │   └── utils/
+│   │       └── markdown.ts           # Безопасный рендер Markdown, #тегов и кликабельных [[wikilinks]]
 │   ├── app.css                       # Подключение Tailwind CSS v4 и темной палитры
 │   ├── main.ts                       # Точка входа фронтенда
-│   └── App.svelte                    # Корневая компоновка интерфейса
+│   └── App.svelte                    # Корневая компоновка интерфейса + глобальный Ctrl+K
 └── src-tauri/                        # Бэкенд (Rust + Tauri v2)
     ├── Cargo.toml
     ├── tauri.conf.json
     └── src/
         ├── main.rs                   # Роутер запуска: `--mcp-stdio` или Tauri GUI
-        ├── lib.rs                    # AppState, 21 Tauri-команда, запуск IPC/WAL и интеграционные тесты
+        ├── lib.rs                    # AppState, 24 Tauri-команды, запуск IPC/WAL и интеграционные тесты
         ├── db/
         │   ├── mod.rs                # BrainDatabase: инициализация SQLite + sqlite-vec, reset, VACUUM INTO
         │   ├── schema.rs             # DDL: nodes, edges, meta, node_revisions, fts_nodes, vec_nodes
-        │   ├── queries.rs            # RRF-поиск, commit, детектор противоречий и синхро-отпечаток WAL
+        │   ├── queries.rs            # RRF-поиск, CRUD, замер RSS/Working Set RAM, детектор противоречий
+        │   ├── importer.rs           # Односторонний импорт Obsidian Vault (.md, YAML, #теги, [[wikilinks]])
         │   └── cartridges.rs         # Реестр профилей `cartridges.json` и метаданные картриджей
         ├── brain/
         │   ├── mod.rs
         │   ├── embedder.rs           # Локальный 384-мерный feature-hash эмбеддер на CPU
         │   ├── plasticity.rs         # Кривая забывания Эббингауза и хеббовское обновление синапсов
-        │   └── sleep.rs              # «Фаза сна»: дедупликация, перенос синапсов, архивация, pruning
+        │   └── sleep.rs              # «Фаза сна»: дедупликация, перенос синапсов, cooldown-защита рёбер
         └── mcp/
             ├── mod.rs
-            ├── server.rs             # JSON-RPC 2.0 MCP-сервер (`memory_recall`, `memory_commit`, `memory_reinforce`)
+            ├── server.rs             # JSON-RPC 2.0 MCP-сервер (9 инструментов)
             ├── ipc.rs                # Мост Named Pipe / Unix Socket + 250 мс WAL fallback-монитор
             └── installer.rs          # Безопасное JSON-слияние конфигов для 5 поддерживаемых клиентов
 ```
@@ -129,7 +133,7 @@ cortexgraph/
   1. Находит семантические дубликаты среди не-`core`/не-`pinned`/не-`archive` узлов (косинусное сходство `>= 0.90` или совпадение заголовка), сливает контекст на узел с большей `strength`.
   2. Переносит и усредняет входящие/исходящие синапсы на выживший узел (`relinked_edges`).
   3. Переводит узлы с `retention < 0.25` в `archive`.
-  4. Ослабляет обычные ребра (`* 0.94`) и удаляет устаревшие (`< 0.12`), сохраняя связи `contradicts`.
+  4. Ослабляет только старые не-`contradicts` ребра (`* 0.94`, если `now - last_fired_at >= 24 ч`) и удаляет устаревшие (`< 0.12`), не трогая недавно активированные синапсы и связи `contradicts`.
 
 ---
 
@@ -141,10 +145,16 @@ cortexgraph/
 - При запуске в режиме `--mcp-stdio` функция `default_brain_path_for_cli()` читает `cartridges.json` и подключается к активному `.brain` (если файл существует), либо к `default.brain`.
 
 ### Встроенный MCP-сервер (`mcp/server.rs`)
-Поддерживает JSON-RPC 2.0 методы `initialize`, `ping`, `tools/list`, `tools/call` и уведомления (например, `notifications/initialized`):
+Поддерживает JSON-RPC 2.0 методы `initialize`, `ping`, `tools/list`, `tools/call` и уведомления (например, `notifications/initialized`) с 9 инструментами:
 - **`memory_recall(query, limit?, minRetention?)`** — гибридный RRF-поиск; возвращает компактные совпадения и `estimatedTokensSaved`, а также отправляет `SynapsePulse`.
-- **`memory_commit(title, content, nodeType?, pinned?)`** — коммит нейрона в активный `.brain`, авто-связывание, детектор противоречий и запись `node_revisions`.
+- **`memory_commit(title, content, nodeType?, pinned?, linkToId?, relation?)`** — коммит нейрона в активный `.brain`, авто-связывание, детектор противоречий и запись `node_revisions`.
+- **`memory_update(nodeId, title?, content?, nodeType?, pinned?, reason?)`** — обновление узла с сохранением предыдущей версии в `node_revisions`.
+- **`memory_delete(nodeId? | sourceId, targetId, relation?)`** — удаление узла по ID или синапса между парой узлов.
 - **`memory_reinforce(nodeIds, boost?)`** — укрепление узлов и связанных синапсов.
+- **`memory_sleep()`** — запуск консолидации «Фаза сна» из агента.
+- **`memory_revisions(nodeId?, limit?)`** — чтение истории изменений и конфликтов из `node_revisions`.
+- **`memory_status(nodeId?, limit?)`** — статистика активного картриджа, реальные счётчики экономии и инспекция отдельного узла.
+- **`memory_cartridge(action?, name?, path?, seedStarter?, projectPath?)`** — список картриджей `.brain`, переключение и создание нового изолированного мозга.
 
 ### Живой IPC-мост (`mcp/ipc.rs`)
 Дочерние процессы `--mcp-stdio` отправляют JSON-сообщения `IpcEventMessage` (`SynapsePulse` / `NodeCommitted`) по Named Pipe (`\\.\pipe\cortexgraph-ipc` на Windows) или Unix Socket (`/tmp/cortexgraph-ipc.sock`).
@@ -157,5 +167,5 @@ cortexgraph/
 ### Tauri-команды (`src-tauri/src/lib.rs`)
 - **Граф и ревизии**: `get_graph_snapshot`, `get_node_revisions`, `commit_memory_node`, `update_memory_node`, `delete_memory_node`, `link_memory_nodes`, `unlink_memory_nodes`
 - **Память и пластичность**: `recall_memory`, `reinforce_memory`, `simulate_forgetting`, `run_sleep_consolidation`
-- **MCP и авто-установка**: `mcp_jsonrpc_request`, `get_mcp_install_status`, `install_mcp_client`, `install_all_mcp_clients`
-- **Картриджи `.brain`**: `export_brain_cartridge`, `import_brain_cartridge`, `list_brain_cartridges`, `create_brain_cartridge`, `switch_brain_cartridge`, `reset_active_brain`
+- **MCP и авто-установка**: `mcp_jsonrpc_request`, `get_mcp_install_status`, `install_mcp_client`, `uninstall_mcp_client`, `install_all_mcp_clients`
+- **Картриджи `.brain` и импорт**: `export_brain_cartridge`, `import_brain_cartridge`, `list_brain_cartridges`, `create_brain_cartridge`, `switch_brain_cartridge`, `bind_cartridge_project`, `reset_active_brain`, `import_obsidian_vault`

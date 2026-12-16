@@ -15,6 +15,7 @@ use crate::db::cartridges::{
     paths_equal_path, record_recent_path, resolve_brain_for_cwd, sanitize_cartridge_slug,
     save_registry, set_project_binding, CartridgeRegistrySummary,
 };
+use crate::db::importer::{self, ObsidianImportReport};
 use crate::db::queries::{
     self, CommitNodeInput, CommitNodeResult, ContradictionFlag, EdgeRelation, GraphSnapshot,
     LinkedNodeSummary, MemoryEdgeRecord, MemoryNodeRecord, NodeRevisionRecord, RecallResult,
@@ -26,7 +27,8 @@ use crate::mcp::ipc::{
     spawn_ipc_listener, spawn_wal_monitor, IpcPulseEmitter, NodeCommittedPayload,
 };
 use crate::mcp::server::{
-    handle_jsonrpc_value, PulseEmitter, SynapsePulseEvent, TraceHitSummary,
+    handle_jsonrpc_with_context, McpServerContext, PulseEmitter, SynapsePulseEvent,
+    TraceHitSummary,
 };
 
 struct AppState {
@@ -238,15 +240,40 @@ fn run_sleep_consolidation(
     sleep::run_consolidation(&db).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ObsidianImportCommandResult {
+    report: ObsidianImportReport,
+    snapshot: GraphSnapshot,
+}
+
 #[tauri::command]
 fn mcp_jsonrpc_request(
     app: AppHandle,
     state: State<'_, AppState>,
     payload: Value,
 ) -> Result<Option<Value>, String> {
-    let db = state.current_db()?;
+    let ctx = McpServerContext {
+        db: Arc::clone(&state.db),
+        app_data_dir: state.app_data_dir.clone(),
+        default_brain_path: state.default_brain_path.clone(),
+    };
     let emitter = TauriPulseEmitter { app };
-    Ok(handle_jsonrpc_value(&db, &emitter, payload))
+    Ok(handle_jsonrpc_with_context(&ctx, &emitter, payload))
+}
+
+#[tauri::command]
+fn import_obsidian_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<ObsidianImportCommandResult, String> {
+    let db = state.current_db()?;
+    let report = importer::import_obsidian_vault(&db, &PathBuf::from(&folder_path))
+        .map_err(|e| e.to_string())?;
+    let snapshot = queries::load_graph_snapshot(&db).map_err(|e| e.to_string())?;
+    let _ = app.emit("brain://graph-synced", &snapshot);
+    Ok(ObsidianImportCommandResult { report, snapshot })
 }
 
 #[tauri::command]
@@ -481,6 +508,12 @@ pub fn run_mcp_stdio() {
         }
     };
 
+    let ctx = McpServerContext {
+        db: Arc::new(RwLock::new(db)),
+        app_data_dir: data_dir,
+        default_brain_path: default_path,
+    };
+
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(err) => {
@@ -489,7 +522,7 @@ pub fn run_mcp_stdio() {
         }
     };
 
-    if let Err(err) = rt.block_on(mcp::server::run_stdio_server(db)) {
+    if let Err(err) = rt.block_on(mcp::server::run_stdio_server(ctx)) {
         eprintln!("MCP stdio server error: {err}");
         std::process::exit(1);
     }
@@ -570,7 +603,8 @@ pub fn run() {
             create_brain_cartridge,
             switch_brain_cartridge,
             bind_cartridge_project,
-            reset_active_brain
+            reset_active_brain,
+            import_obsidian_vault
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|err| {
@@ -586,7 +620,7 @@ mod tests {
         inspect_client_at_path, install_client_at_path, uninstall_client_at_path, SupportedClient,
     };
     use crate::mcp::ipc::{run_ipc_server_loop, IpcEventMessage};
-    use crate::mcp::server::NoopPulseEmitter;
+    use crate::mcp::server::{handle_jsonrpc_value, NoopPulseEmitter};
     use serde_json::json;
 
     #[test]
@@ -640,7 +674,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .expect("tools/list response");
-        assert_eq!(list_resp["result"]["tools"].as_array().map(Vec::len), Some(6));
+        assert_eq!(list_resp["result"]["tools"].as_array().map(Vec::len), Some(9));
 
         let recall_resp = handle_jsonrpc_value(
             &db,
@@ -987,7 +1021,8 @@ mod tests {
         default_db.reset(true).expect("reset default with starter");
         let after_seed_reset = queries::load_graph_snapshot(&default_db).expect("load seeded");
         assert!(after_seed_reset.nodes.len() >= 8);
-        assert!(after_seed_reset.tokens_saved > 0);
+        assert_eq!(after_seed_reset.tokens_saved, 0);
+        assert_eq!(after_seed_reset.recalls_count, 0);
 
         drop(blank_db);
         drop(default_db);
@@ -1649,5 +1684,405 @@ mod tests {
         )
         .expect("parse sleep");
         assert!(sleep_json["report"]["durationMs"].as_u64().is_some());
+    }
+
+    #[test]
+    fn test_real_ram_metric_and_zero_seed_counters() {
+        let ram = queries::measure_process_ram_mb();
+        assert!(ram > 0.5 && ram < 10_000.0, "expected realistic process RAM, got {ram}");
+
+        let db = BrainDatabase::open_in_memory().expect("in-memory db");
+        let snap = queries::load_graph_snapshot(&db).expect("load snapshot");
+        assert_eq!(snap.tokens_saved, 0);
+        assert_eq!(snap.recalls_count, 0);
+        assert!(snap.ram_usage_mb > 0.5);
+    }
+
+    #[test]
+    fn test_sleep_edge_decay_respects_last_fired_at_cooldown() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-sleep-cd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let brain_path = temp_dir.join("cooldown.brain");
+        let db = BrainDatabase::create_cartridge(&brain_path, false).expect("create blank db");
+
+        let n1 = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Fresh Alpha Node".to_string(),
+                content: "Unique alpha subsystem details".to_string(),
+                node_type: NodeType::Core,
+                pinned: Some(true),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("n1");
+
+        let n2 = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Fresh Beta Node".to_string(),
+                content: "Distinct beta networking notes".to_string(),
+                node_type: NodeType::Core,
+                pinned: Some(true),
+                link_to_id: Some(n1.node.id.clone()),
+                relation: Some(EdgeRelation::DependsOn),
+            },
+        )
+        .expect("n2");
+
+        let n3 = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Stale Gamma Node".to_string(),
+                content: "Old gamma storage calibration".to_string(),
+                node_type: NodeType::Core,
+                pinned: Some(true),
+                link_to_id: Some(n1.node.id.clone()),
+                relation: Some(EdgeRelation::RelatesTo),
+            },
+        )
+        .expect("n3");
+
+        // Make n3 -> n1 edge stale (older than 48h), keep n2 -> n1 fresh
+        let old_ts = chrono::Utc::now().timestamp_millis() - 2 * 86_400_000;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE edges SET last_fired_at = ?1, weight = 0.80 WHERE source_id = ?2 AND target_id = ?3",
+                rusqlite::params![old_ts, n3.node.id, n1.node.id],
+            )
+            .map_err(|e| crate::db::DbError::QueryFailed(e.to_string()))?;
+            Ok(())
+        })
+        .expect("age stale edge");
+
+        let before_snap = queries::load_graph_snapshot(&db).expect("before snapshot");
+        let fresh_weight_before = before_snap
+            .edges
+            .iter()
+            .find(|e| e.source_id == n2.node.id && e.target_id == n1.node.id)
+            .expect("fresh edge exists before sleep")
+            .weight;
+
+        let report = sleep::run_consolidation(&db).expect("run sleep");
+        assert_eq!(report.decayed_edges, 1);
+
+        let snap = queries::load_graph_snapshot(&db).expect("snapshot");
+        let fresh_edge = snap
+            .edges
+            .iter()
+            .find(|e| e.source_id == n2.node.id && e.target_id == n1.node.id)
+            .expect("fresh edge exists");
+        assert!((fresh_edge.weight - fresh_weight_before).abs() < 1e-6);
+
+        let stale_edge = snap
+            .edges
+            .iter()
+            .find(|e| e.source_id == n3.node.id && e.target_id == n1.node.id)
+            .expect("stale edge exists");
+        assert!(stale_edge.weight < 0.80);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_mcp_memory_update_and_delete() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-upd-del-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let brain_path = temp_dir.join("crud.brain");
+        let db = BrainDatabase::create_cartridge(&brain_path, false).expect("create blank db");
+        let emitter = NoopPulseEmitter;
+
+        let a = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Cache Strategy".to_string(),
+                content: "Initial TTL = 60s".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("commit a");
+
+        let b = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Worker Pool".to_string(),
+                content: "Pool size = 4".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: Some(a.node.id.clone()),
+                relation: Some(EdgeRelation::DependsOn),
+            },
+        )
+        .expect("commit b");
+
+        // 1. memory_update records previous version in node_revisions
+        let upd_resp = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_update",
+                    "arguments": {
+                        "nodeId": a.node.id,
+                        "title": "Cache Strategy v2",
+                        "content": "Updated TTL = 300s",
+                        "nodeType": "core",
+                        "pinned": true,
+                        "reason": "Tuned cache TTL after load test"
+                    }
+                }
+            }),
+        )
+        .expect("memory_update response");
+        let upd_json: Value = serde_json::from_str(
+            upd_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse memory_update");
+        assert_eq!(upd_json["updated"], true);
+        assert_eq!(upd_json["revisionRecorded"], true);
+        assert_eq!(upd_json["node"]["title"], "Cache Strategy v2");
+        assert_eq!(upd_json["node"]["nodeType"], "core");
+        assert_eq!(upd_json["node"]["pinned"], true);
+
+        let revs = queries::load_node_revisions(&db, &a.node.id).expect("load revisions");
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].previous_title, "Cache Strategy");
+        assert_eq!(revs[0].previous_content, "Initial TTL = 60s");
+        assert_eq!(revs[0].reason, "Tuned cache TTL after load test");
+
+        // 2. memory_delete removes edge by sourceId/targetId
+        let del_edge_resp = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_delete",
+                    "arguments": {
+                        "sourceId": b.node.id,
+                        "targetId": a.node.id,
+                        "relation": "depends_on"
+                    }
+                }
+            }),
+        )
+        .expect("delete edge resp");
+        let del_edge_json: Value = serde_json::from_str(
+            del_edge_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse delete edge");
+        assert_eq!(del_edge_json["kind"], "edge");
+        assert_eq!(del_edge_json["deleted"], true);
+
+        // 3. memory_delete removes node by nodeId
+        let del_node_resp = handle_jsonrpc_value(
+            &db,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_delete",
+                    "arguments": { "nodeId": b.node.id }
+                }
+            }),
+        )
+        .expect("delete node resp");
+        let del_node_json: Value = serde_json::from_str(
+            del_node_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse delete node");
+        assert_eq!(del_node_json["kind"], "node");
+        assert_eq!(del_node_json["deleted"], true);
+        assert!(queries::load_node_by_id(&db, &b.node.id).expect("check deleted").is_none());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_mcp_memory_cartridge_list_create_and_switch() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-mcp-cart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let default_path = temp_dir.join("default.brain");
+        let default_db = BrainDatabase::open(&default_path).expect("open default");
+        let ctx = McpServerContext {
+            db: Arc::new(RwLock::new(default_db)),
+            app_data_dir: temp_dir.clone(),
+            default_brain_path: default_path.clone(),
+        };
+        let emitter = NoopPulseEmitter;
+
+        // 1. Create a new clean cartridge via MCP
+        let create_resp = handle_jsonrpc_with_context(
+            &ctx,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_cartridge",
+                    "arguments": {
+                        "action": "create",
+                        "name": "alpha-project",
+                        "seedStarter": false
+                    }
+                }
+            }),
+        )
+        .expect("create cartridge resp");
+        let create_json: Value = serde_json::from_str(
+            create_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse create cartridge");
+        assert_eq!(create_json["action"], "create");
+        assert_eq!(create_json["activeName"], "alpha-project.brain");
+
+        // Commit a node into the newly switched active cartridge
+        let _ = handle_jsonrpc_with_context(
+            &ctx,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_commit",
+                    "arguments": {
+                        "title": "Alpha Isolation",
+                        "content": "Lives exclusively in alpha-project.brain"
+                    }
+                }
+            }),
+        )
+        .expect("commit to alpha");
+
+        // 2. List cartridges
+        let list_resp = handle_jsonrpc_with_context(
+            &ctx,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_cartridge",
+                    "arguments": { "action": "list" }
+                }
+            }),
+        )
+        .expect("list resp");
+        let list_json: Value = serde_json::from_str(
+            list_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse list");
+        assert_eq!(list_json["activeName"], "alpha-project.brain");
+        assert!(list_json["cartridges"].as_array().map(Vec::len).unwrap_or(0) >= 2);
+
+        // 3. Switch back to default.brain
+        let switch_resp = handle_jsonrpc_with_context(
+            &ctx,
+            &emitter,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_cartridge",
+                    "arguments": {
+                        "action": "switch",
+                        "name": "default.brain"
+                    }
+                }
+            }),
+        )
+        .expect("switch resp");
+        let switch_json: Value = serde_json::from_str(
+            switch_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .expect("parse switch");
+        assert_eq!(switch_json["activeName"], "default.brain");
+
+        // Verify alpha-project node is isolated from default.brain
+        let default_snap = queries::load_graph_snapshot(&ctx.current_db().unwrap()).unwrap();
+        assert!(!default_snap.nodes.iter().any(|n| n.title == "Alpha Isolation"));
+
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_obsidian_one_way_markdown_import() {
+        let temp_dir = std::env::temp_dir().join(format!("cg-obs-{}", uuid::Uuid::new_v4()));
+        let vault_dir = temp_dir.join("vault");
+        let sub_dir = vault_dir.join("architecture");
+        let hidden_dir = vault_dir.join(".obsidian");
+        std::fs::create_dir_all(&sub_dir).expect("create vault sub");
+        std::fs::create_dir_all(&hidden_dir).expect("create .obsidian");
+
+        std::fs::write(
+            hidden_dir.join("ignored.md"),
+            "# Should Be Ignored\nInternal Obsidian config.",
+        )
+        .expect("write hidden");
+
+        std::fs::write(
+            vault_dir.join("Database Choice.md"),
+            "---\ntags: [sqlite, storage]\npinned: true\n---\n# Database Choice\n\nWe store local state in SQLite and link to [[Sync Protocol|Sync]] and [[architecture/Caching Layer#L1]].\n\n#localfirst\n",
+        )
+        .expect("write note 1");
+
+        std::fs::write(
+            vault_dir.join("Sync Protocol.md"),
+            "# Sync Protocol\n\nUses WAL polling and relies on [[Database Choice]].\n",
+        )
+        .expect("write note 2");
+
+        std::fs::write(
+            sub_dir.join("Caching Layer.md"),
+            "---\ntype: semantic\n---\nIn-memory LRU cache supporting [[Database Choice]].\n",
+        )
+        .expect("write note 3");
+
+        let brain_path = temp_dir.join("imported.brain");
+        let db = BrainDatabase::create_cartridge(&brain_path, false).expect("create blank db");
+
+        let report = importer::import_obsidian_vault(&db, &vault_dir).expect("import vault");
+        assert_eq!(report.total_files, 3);
+        assert_eq!(report.imported_nodes, 3);
+        assert_eq!(report.skipped_nodes, 0);
+        assert_eq!(report.created_links, 4);
+
+        let snap = queries::load_graph_snapshot(&db).expect("load snapshot");
+        assert_eq!(snap.nodes.len(), 3);
+        let db_node = snap
+            .nodes
+            .iter()
+            .find(|n| n.title == "Database Choice")
+            .expect("db choice node");
+        assert!(db_node.pinned);
+        assert_eq!(db_node.node_type, NodeType::Core);
+        assert!(db_node.content.contains("#sqlite"));
+        assert!(db_node.content.contains("#localfirst"));
+
+        // Re-running import skips existing notes cleanly without creating duplicates
+        let second = importer::import_obsidian_vault(&db, &vault_dir).expect("re-import vault");
+        assert_eq!(second.imported_nodes, 0);
+        assert_eq!(second.skipped_nodes, 3);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

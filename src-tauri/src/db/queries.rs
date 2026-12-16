@@ -427,12 +427,12 @@ pub fn seed_if_empty(db: &BrainDatabase) -> Result<(), DbError> {
         }
 
         tx.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('tokens_saved', '14820')",
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('tokens_saved', '0')",
             [],
         )
         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         tx.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('recalls_count', '37')",
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('recalls_count', '0')",
             [],
         )
         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
@@ -442,9 +442,78 @@ pub fn seed_if_empty(db: &BrainDatabase) -> Result<(), DbError> {
     })
 }
 
+/// Measures actual process Resident Set Size / Working Set in MiB with a safe fallback.
+pub fn measure_process_ram_mb() -> f64 {
+    const FALLBACK_RAM_MB: f64 = 16.0;
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::mem::{size_of, zeroed};
+
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+
+        unsafe {
+            let mut counters: ProcessMemoryCounters = zeroed();
+            counters.cb = size_of::<ProcessMemoryCounters>() as u32;
+            let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
+            if ok != 0 && counters.working_set_size > 0 {
+                let mb = counters.working_set_size as f64 / (1024.0 * 1024.0);
+                return (mb * 10.0).round() / 10.0;
+            }
+        }
+        return FALLBACK_RAM_MB;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            if let Some(rss_pages_str) = statm.split_whitespace().nth(1) {
+                if let Ok(rss_pages) = rss_pages_str.parse::<u64>() {
+                    let bytes = rss_pages.saturating_mul(4096);
+                    let mb = bytes as f64 / (1024.0 * 1024.0);
+                    if mb > 0.0 {
+                        return (mb * 10.0).round() / 10.0;
+                    }
+                }
+            }
+        }
+        return FALLBACK_RAM_MB;
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        FALLBACK_RAM_MB
+    }
+}
+
 pub fn load_graph_snapshot(db: &BrainDatabase) -> Result<GraphSnapshot, DbError> {
     let active_brain_path = db.path().display().to_string();
     let active_brain_name = db.display_name();
+    let ram_usage_mb = measure_process_ram_mb();
     db.with_conn(|conn| {
         let nodes = load_all_nodes_conn(conn)?;
         let edges = load_all_edges_conn(conn)?;
@@ -456,7 +525,7 @@ pub fn load_graph_snapshot(db: &BrainDatabase) -> Result<GraphSnapshot, DbError>
             edges,
             tokens_saved,
             recalls_count,
-            ram_usage_mb: 18.4,
+            ram_usage_mb,
             active_brain_path,
             active_brain_name,
         })
@@ -957,7 +1026,122 @@ pub fn update_node(
     })
 }
 
+pub fn update_node_with_revision(
+    db: &BrainDatabase,
+    id: &str,
+    patch: UpdateNodeInput,
+    reason: Option<&str>,
+) -> Result<(MemoryNodeRecord, bool), DbError> {
+    let existing = db
+        .with_conn(|conn| load_node_by_id_conn(conn, id))?
+        .ok_or_else(|| DbError::QueryFailed(format!("node not found: {id}")))?;
+
+    let next_title = patch
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| existing.title.clone());
+    let next_content = patch
+        .content
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| existing.content.clone());
+    let next_type = patch.node_type.unwrap_or(existing.node_type);
+    let next_pinned = patch.pinned.unwrap_or(existing.pinned);
+    let changed = next_title != existing.title
+        || next_content != existing.content
+        || next_type != existing.node_type
+        || next_pinned != existing.pinned;
+
+    if !changed {
+        return Ok((existing, false));
+    }
+
+    let next_retention = if next_pinned { 1.0 } else { existing.retention };
+    let next_tokens = estimate_tokens(&format!("{next_title} {next_content}"));
+    let now = Utc::now().timestamp_millis();
+
+    let embedding = db
+        .embedder()
+        .embed_text(&format!("{next_title}\n{next_content}"))?;
+    let embedding_bytes = f32_slice_to_le_bytes(&embedding);
+
+    let rev_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Обновление нейрона через memory_update")
+        .to_string();
+    let rev_id = format!("rev-{}", &Uuid::new_v4().to_string()[..8]);
+
+    let updated = db.with_conn(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute(
+            r#"
+            INSERT INTO node_revisions (
+                id, node_id, superseded_by_id, reason, previous_title, previous_content, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![
+                rev_id,
+                id,
+                id,
+                rev_reason,
+                existing.title,
+                existing.content,
+                now,
+            ],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute(
+            r#"
+            UPDATE nodes
+            SET title = ?2,
+                content = ?3,
+                node_type = ?4,
+                pinned = ?5,
+                retention = ?6,
+                token_estimate = ?7,
+                updated_at = ?8
+            WHERE id = ?1
+            "#,
+            params![
+                id,
+                next_title,
+                next_content,
+                next_type.as_str(),
+                i64::from(next_pinned),
+                next_retention,
+                next_tokens as i64,
+                now,
+            ],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.execute("DELETE FROM vec_nodes WHERE node_id = ?1", params![id])
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO vec_nodes (node_id, embedding) VALUES (?1, ?2)",
+            params![id, embedding_bytes],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        load_node_by_id_conn(conn, id)?
+            .ok_or_else(|| DbError::QueryFailed(format!("node disappeared after update: {id}")))
+    })?;
+
+    Ok((updated, true))
+}
+
 pub fn delete_node(db: &BrainDatabase, id: &str) -> Result<(), DbError> {
+    let _ = delete_node_checked(db, id)?;
+    Ok(())
+}
+
+pub fn delete_node_checked(db: &BrainDatabase, id: &str) -> Result<bool, DbError> {
     db.with_conn(|conn| {
         let tx = conn
             .transaction()
@@ -967,10 +1151,34 @@ pub fn delete_node(db: &BrainDatabase, id: &str) -> Result<(), DbError> {
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         tx.execute("DELETE FROM fts_nodes WHERE node_id = ?1", params![id])
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        tx.execute("DELETE FROM nodes WHERE id = ?1", params![id])
+        let deleted = tx
+            .execute("DELETE FROM nodes WHERE id = ?1", params![id])
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         tx.commit().map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        Ok(())
+        Ok(deleted > 0)
+    })
+}
+
+pub fn delete_edges_between(
+    db: &BrainDatabase,
+    source_id: &str,
+    target_id: &str,
+    relation: Option<EdgeRelation>,
+) -> Result<usize, DbError> {
+    db.with_conn(|conn| {
+        let deleted = if let Some(rel) = relation {
+            conn.execute(
+                "DELETE FROM edges WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+                params![source_id, target_id, rel.as_str()],
+            )
+        } else {
+            conn.execute(
+                "DELETE FROM edges WHERE source_id = ?1 AND target_id = ?2",
+                params![source_id, target_id],
+            )
+        }
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(deleted)
     })
 }
 
@@ -1566,7 +1774,7 @@ fn build_fts_query(raw: &str) -> String {
     }
 }
 
-fn insert_edge_tx(
+pub(crate) fn insert_edge_tx(
     conn: &Connection,
     source_id: &str,
     target_id: &str,

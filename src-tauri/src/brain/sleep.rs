@@ -16,6 +16,8 @@ use crate::db::{BrainDatabase, DbError};
 const DUPLICATE_COSINE_THRESHOLD: f32 = 0.90;
 const EDGE_DECAY_FACTOR: f64 = 0.94;
 const MIN_EDGE_WEIGHT: f64 = 0.12;
+/// Minimum idle time before a synapse begins decaying during Sleep Phase (24 hours).
+pub const EDGE_DECAY_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -253,11 +255,14 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
             }
         }
 
-        // 4. Decay & prune stale edges
+        // 4. Decay & prune stale edges (skipping contradictions and recently fired synapses)
         let current_edges = load_all_edges_conn(&tx)?;
         for edge in current_edges {
             if edge.relation == EdgeRelation::Contradicts {
                 // Keep contradiction provenance intact, only gentle decay
+                continue;
+            }
+            if now.saturating_sub(edge.last_fired_at) < EDGE_DECAY_COOLDOWN_MS {
                 continue;
             }
             let next_weight =

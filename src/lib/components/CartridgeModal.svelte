@@ -12,6 +12,23 @@
   let busy = $state(false);
   let confirmReset = $state<'none' | 'blank' | 'starter'>('none');
   let errorMsg = $state('');
+  let obsidianReportMsg = $state('');
+
+  async function handleImportObsidian(): Promise<void> {
+    busy = true;
+    errorMsg = '';
+    obsidianReportMsg = '';
+    try {
+      const report = await brainStore.importObsidianVault();
+      if (report) {
+        obsidianReportMsg = `Импортировано ${report.importedNodes} заметок, создано ${report.createdLinks} связей (пропущено дублей: ${report.skippedNodes}, всего .md: ${report.totalFiles}, ${report.durationMs} мс)`;
+      }
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   async function handleBindProject(cartridgePath: string): Promise<void> {
     busy = true;
@@ -47,6 +64,7 @@
   $effect(() => {
     if (open) {
       errorMsg = '';
+      obsidianReportMsg = '';
       confirmReset = 'none';
       void brainStore.refreshCartridges();
     }
@@ -133,6 +151,12 @@
           </p>
         {/if}
 
+        {#if obsidianReportMsg}
+          <p class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+            {obsidianReportMsg}
+          </p>
+        {/if}
+
         <!-- Create New Cartridge -->
         <form
           onsubmit={handleCreate}
@@ -170,7 +194,16 @@
         <div class="space-y-2">
           <div class="flex items-center justify-between">
             <p class="text-xs font-medium text-slate-300">Недавние и сохранённые профили</p>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onclick={handleImportObsidian}
+                class="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-40"
+                title="Односторонний импорт папки .md заметок из Obsidian в активный .brain"
+              >
+                Импорт из Obsidian (.md)
+              </button>
               <button
                 type="button"
                 onclick={() => brainStore.importCartridge()}

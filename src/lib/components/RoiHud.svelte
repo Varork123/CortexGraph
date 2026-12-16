@@ -4,8 +4,6 @@
   import McpModal from './McpModal.svelte';
 
   const metrics = $derived(brainStore.metrics);
-  let showMcpModal = $state(false);
-  let showCartridgeModal = $state(false);
 
   async function handleSleep(): Promise<void> {
     await brainStore.runSleepPhase();
@@ -39,7 +37,7 @@
         </span>
         <button
           type="button"
-          onclick={() => (showCartridgeModal = true)}
+          onclick={() => brainStore.openCartridgesModal()}
           class="flex items-center gap-1 rounded-full bg-cyan-500/10 px-2.5 py-0.5 font-mono text-[10px] text-cyan-300 ring-1 ring-cyan-500/30 transition hover:bg-cyan-500/20"
           title="Управление профилями и картриджами .brain"
         >
@@ -95,7 +93,19 @@
 
     <button
       type="button"
-      onclick={() => (showCartridgeModal = true)}
+      onclick={() => brainStore.toggleCommandPalette(true)}
+      class="flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/40 hover:bg-slate-800"
+      title="Командная палитра (Ctrl+K)"
+    >
+      <span>Поиск / Команды</span>
+      <kbd class="rounded border border-slate-700 bg-[#06080d] px-1 py-0.5 font-mono text-[9px] text-cyan-300">
+        Ctrl+K
+      </kbd>
+    </button>
+
+    <button
+      type="button"
+      onclick={() => brainStore.openCartridgesModal()}
       class="rounded-xl border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:bg-slate-800"
       title="Недавние картриджи, создание, сброс и экспорт/импорт .brain"
     >
@@ -104,7 +114,7 @@
 
     <button
       type="button"
-      onclick={() => (showMcpModal = true)}
+      onclick={() => brainStore.openMcpModal()}
       class="flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition {brainStore.mcpConnectedCount > 0
         ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
         : 'border-cyan-500/30 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20'}"
@@ -146,5 +156,11 @@
   </div>
 </header>
 
-<CartridgeModal open={showCartridgeModal} onclose={() => (showCartridgeModal = false)} />
-<McpModal open={showMcpModal} onclose={() => (showMcpModal = false)} />
+<CartridgeModal
+  open={brainStore.showCartridgeModal}
+  onclose={() => brainStore.closeCartridgesModal()}
+/>
+<McpModal
+  open={brainStore.showMcpModal}
+  onclose={() => brainStore.closeMcpModal()}
+/>

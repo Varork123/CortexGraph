@@ -1,4 +1,5 @@
 pub mod cartridges;
+pub mod importer;
 pub mod queries;
 pub mod schema;
 

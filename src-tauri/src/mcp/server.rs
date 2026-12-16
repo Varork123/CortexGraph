@@ -1,15 +1,39 @@
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::brain::sleep;
+use crate::db::cartridges::{
+    build_registry_summary, cartridges_folder_path, load_registry, paths_equal_path,
+    record_recent_path, sanitize_cartridge_slug, save_registry, set_project_binding,
+};
 use crate::db::queries::{
-    commit_node, hybrid_recall, load_graph_snapshot, load_node_by_id, load_node_revisions,
-    load_recent_revisions, reinforce_nodes, CommitNodeInput, ContradictionFlag, EdgeRelation,
-    LinkedNodeSummary, NodeType, RecallResult,
+    commit_node, delete_edges_between, delete_node_checked, hybrid_recall, load_graph_snapshot,
+    load_node_by_id, load_node_revisions, load_recent_revisions, reinforce_nodes,
+    update_node_with_revision, CommitNodeInput, ContradictionFlag, EdgeRelation, LinkedNodeSummary,
+    NodeType, RecallResult, UpdateNodeInput,
 };
 use crate::db::BrainDatabase;
+
+#[derive(Clone)]
+pub struct McpServerContext {
+    pub db: Arc<RwLock<BrainDatabase>>,
+    pub app_data_dir: PathBuf,
+    pub default_brain_path: PathBuf,
+}
+
+impl McpServerContext {
+    pub fn current_db(&self) -> Result<BrainDatabase, (i64, String)> {
+        self.db
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| (-32000, "database lock poisoned".to_string()))
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -82,10 +106,35 @@ struct JsonRpcRequest {
     params: Value,
 }
 
-/// Processes a single MCP JSON-RPC 2.0 request and returns an optional response
-/// (`None` for notifications).
+/// Processes a single MCP JSON-RPC 2.0 request against a standalone `BrainDatabase`.
 pub fn handle_jsonrpc_value(
     db: &BrainDatabase,
+    emitter: &dyn PulseEmitter,
+    raw: Value,
+) -> Option<Value> {
+    let base_dir = db
+        .path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("cortexgraph-mcp"));
+    let default_brain_path = if db.path().as_os_str().is_empty() || db.path().to_str() == Some(":memory:") {
+        base_dir.join("default.brain")
+    } else {
+        db.path().to_path_buf()
+    };
+    let ctx = McpServerContext {
+        db: Arc::new(RwLock::new(db.clone())),
+        app_data_dir: base_dir,
+        default_brain_path,
+    };
+    handle_jsonrpc_with_context(&ctx, emitter, raw)
+}
+
+/// Processes a single MCP JSON-RPC 2.0 request with cartridge-aware server context
+/// (`None` for notifications).
+pub fn handle_jsonrpc_with_context(
+    ctx: &McpServerContext,
     emitter: &dyn PulseEmitter,
     raw: Value,
 ) -> Option<Value> {
@@ -248,10 +297,103 @@ pub fn handle_jsonrpc_value(
                             }
                         }
                     }
+                },
+                {
+                    "name": "memory_update",
+                    "description": "Update an existing memory neuron's title, content, layer (`nodeType`), or `pinned` status while preserving its previous title and content in immutable `node_revisions` history.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "nodeId": {
+                                "type": "string",
+                                "description": "ID of the existing memory neuron to update."
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "Optional replacement title."
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Optional replacement Markdown content."
+                            },
+                            "nodeType": {
+                                "type": "string",
+                                "enum": ["core", "semantic", "episodic", "archive"],
+                                "description": "Optional replacement cognitive layer."
+                            },
+                            "pinned": {
+                                "type": "boolean",
+                                "description": "Optional pinned flag (pinned neurons are immune to Ebbinghaus forgetting)."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Optional explanation stored in `node_revisions`."
+                            }
+                        },
+                        "required": ["nodeId"]
+                    }
+                },
+                {
+                    "name": "memory_delete",
+                    "description": "Delete a memory neuron by `nodeId` (cascading its synapses and vectors), or delete synapse edge(s) between `sourceId` and `targetId` (optionally filtered by `relation`).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "nodeId": {
+                                "type": "string",
+                                "description": "ID of the neuron to delete."
+                            },
+                            "sourceId": {
+                                "type": "string",
+                                "description": "Source neuron ID when deleting synapse edge(s)."
+                            },
+                            "targetId": {
+                                "type": "string",
+                                "description": "Target neuron ID when deleting synapse edge(s)."
+                            },
+                            "relation": {
+                                "type": "string",
+                                "enum": ["relates_to", "part_of", "depends_on", "fixes", "derived_from", "contradicts"],
+                                "description": "Optional edge relation filter when deleting between `sourceId` and `targetId`."
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "memory_cartridge",
+                    "description": "List `.brain` cartridges and inspect the active brain profile, switch to an existing cartridge by `path` or `name`, or create and activate a new `.brain` cartridge.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "switch", "create"],
+                                "default": "list",
+                                "description": "'list' to view profiles, 'switch' to activate another cartridge, 'create' to create and switch to a new cartridge."
+                            },
+                            "name": {
+                                "type": "string",
+                                "description": "Cartridge name/slug for 'create' or 'switch'."
+                            },
+                            "path": {
+                                "type": "string",
+                                "description": "Full `.brain` file path for 'switch'."
+                            },
+                            "seedStarter": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "Whether to seed starter nodes when creating a new cartridge (default false)."
+                            },
+                            "projectPath": {
+                                "type": "string",
+                                "description": "Optional project folder path to bind to the created or switched cartridge."
+                            }
+                        }
+                    }
                 }
             ]
         })),
-        "tools/call" => handle_tools_call(db, emitter, &req.params),
+        "tools/call" => handle_tools_call(ctx, emitter, &req.params),
         other => Err((-32601, format!("Method not found: {other}"))),
     };
 
@@ -266,10 +408,12 @@ pub fn handle_jsonrpc_value(
 }
 
 fn handle_tools_call(
-    db: &BrainDatabase,
+    ctx: &McpServerContext,
     emitter: &dyn PulseEmitter,
     params: &Value,
 ) -> Result<Value, (i64, String)> {
+    let db = ctx.current_db()?;
+    let db = &db;
     let tool_name = params
         .get("name")
         .and_then(Value::as_str)
@@ -633,7 +777,355 @@ fn handle_tools_call(
                 "content": [{ "type": "text", "text": text }]
             }))
         }
+        "memory_update" => {
+            let node_id = args
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or((-32602, "missing 'nodeId' argument".to_string()))?;
+
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let node_type = match args.get("nodeType").and_then(Value::as_str) {
+                Some(raw) => Some(NodeType::from_db(raw).map_err(|e| (-32602, e.to_string()))?),
+                None => None,
+            };
+            let pinned = args.get("pinned").and_then(Value::as_bool);
+            let reason = args.get("reason").and_then(Value::as_str);
+
+            if title.is_none() && content.is_none() && node_type.is_none() && pinned.is_none() {
+                return Err((
+                    -32602,
+                    "memory_update requires at least one of 'title', 'content', 'nodeType', or 'pinned'".to_string(),
+                ));
+            }
+
+            let (updated, revision_recorded) = update_node_with_revision(
+                db,
+                node_id,
+                UpdateNodeInput {
+                    title,
+                    content,
+                    node_type,
+                    pinned,
+                },
+                reason,
+            )
+            .map_err(|e| (-32000, e.to_string()))?;
+
+            emitter.emit_synapse_pulse(&SynapsePulseEvent {
+                query: format!("update:{}", updated.title),
+                matched_node_ids: vec![updated.id.clone()],
+                activated_edge_keys: Vec::new(),
+                estimated_tokens_saved: 0,
+                hits: Vec::new(),
+                source: "mcp".to_string(),
+            });
+
+            let text = serde_json::to_string_pretty(&json!({
+                "updated": true,
+                "revisionRecorded": revision_recorded,
+                "node": updated
+            }))
+            .unwrap_or_default();
+
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+        }
+        "memory_delete" => {
+            let node_id = args
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let source_id = args
+                .get("sourceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_id = args
+                .get("targetId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(id) = node_id {
+                let deleted =
+                    delete_node_checked(db, id).map_err(|e| (-32000, e.to_string()))?;
+                if !deleted {
+                    return Err((-32000, format!("node not found: {id}")));
+                }
+
+                emitter.emit_synapse_pulse(&SynapsePulseEvent {
+                    query: format!("delete:{id}"),
+                    matched_node_ids: Vec::new(),
+                    activated_edge_keys: Vec::new(),
+                    estimated_tokens_saved: 0,
+                    hits: Vec::new(),
+                    source: "mcp".to_string(),
+                });
+
+                let text = serde_json::to_string_pretty(&json!({
+                    "kind": "node",
+                    "deleted": true,
+                    "nodeId": id
+                }))
+                .unwrap_or_default();
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": text }]
+                }));
+            }
+
+            if let (Some(src), Some(dst)) = (source_id, target_id) {
+                let relation = match args.get("relation").and_then(Value::as_str) {
+                    Some(raw) => {
+                        Some(EdgeRelation::from_db(raw).map_err(|e| (-32602, e.to_string()))?)
+                    }
+                    None => None,
+                };
+                let deleted_count = delete_edges_between(db, src, dst, relation)
+                    .map_err(|e| (-32000, e.to_string()))?;
+                if deleted_count == 0 {
+                    return Err((
+                        -32000,
+                        format!("no matching edge found between {src} and {dst}"),
+                    ));
+                }
+
+                emitter.emit_synapse_pulse(&SynapsePulseEvent {
+                    query: format!("unlink:{src}->{dst}"),
+                    matched_node_ids: vec![src.to_string(), dst.to_string()],
+                    activated_edge_keys: Vec::new(),
+                    estimated_tokens_saved: 0,
+                    hits: Vec::new(),
+                    source: "mcp".to_string(),
+                });
+
+                let text = serde_json::to_string_pretty(&json!({
+                    "kind": "edge",
+                    "deleted": true,
+                    "deletedCount": deleted_count,
+                    "sourceId": src,
+                    "targetId": dst,
+                    "relation": relation.map(|r| r.as_str())
+                }))
+                .unwrap_or_default();
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": text }]
+                }));
+            }
+
+            Err((
+                -32602,
+                "memory_delete requires 'nodeId' or both 'sourceId' and 'targetId'".to_string(),
+            ))
+        }
+        "memory_cartridge" => handle_memory_cartridge(ctx, emitter, &args),
         other => Err((-32602, format!("Unknown tool: {other}"))),
+    }
+}
+
+fn handle_memory_cartridge(
+    ctx: &McpServerContext,
+    emitter: &dyn PulseEmitter,
+    args: &Value,
+) -> Result<Value, (i64, String)> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_lowercase();
+    let project_path = args
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match action.as_str() {
+        "list" => {
+            let active = ctx.current_db()?;
+            let summary = build_registry_summary(
+                &ctx.app_data_dir,
+                &ctx.default_brain_path,
+                active.path(),
+            );
+            let text = serde_json::to_string_pretty(&json!({
+                "action": "list",
+                "activeName": summary.active_name,
+                "activePath": summary.active_path,
+                "activeProjectPath": summary.active_project_path,
+                "cartridgesDir": summary.cartridges_dir,
+                "cartridges": summary.cartridges
+            }))
+            .unwrap_or_default();
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+        }
+        "create" => {
+            let raw_name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or((-32602, "missing 'name' argument for create".to_string()))?;
+            let seed_starter = args
+                .get("seedStarter")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let slug = sanitize_cartridge_slug(raw_name);
+            let target_dir = cartridges_folder_path(&ctx.app_data_dir);
+            let mut candidate = target_dir.join(format!("{slug}.brain"));
+            let mut suffix = 2_u32;
+            while candidate.exists() {
+                candidate = target_dir.join(format!("{slug}-{suffix}.brain"));
+                suffix += 1;
+            }
+
+            let created = BrainDatabase::create_cartridge(&candidate, seed_starter)
+                .map_err(|e| (-32000, e.to_string()))?;
+            {
+                let mut guard = ctx
+                    .db
+                    .write()
+                    .map_err(|_| (-32000, "database lock poisoned".to_string()))?;
+                *guard = created.clone();
+            }
+
+            let mut reg = load_registry(&ctx.app_data_dir, &ctx.default_brain_path);
+            record_recent_path(&mut reg, &candidate, true);
+            if let Some(proj) = project_path {
+                set_project_binding(&mut reg, &candidate, Some(proj));
+            }
+            save_registry(&ctx.app_data_dir, &reg).map_err(|e| (-32000, e.to_string()))?;
+
+            let summary = build_registry_summary(
+                &ctx.app_data_dir,
+                &ctx.default_brain_path,
+                created.path(),
+            );
+            emitter.emit_synapse_pulse(&SynapsePulseEvent {
+                query: format!("cartridge:create:{}", summary.active_name),
+                matched_node_ids: Vec::new(),
+                activated_edge_keys: Vec::new(),
+                estimated_tokens_saved: 0,
+                hits: Vec::new(),
+                source: "mcp".to_string(),
+            });
+
+            let text = serde_json::to_string_pretty(&json!({
+                "action": "create",
+                "activeName": summary.active_name,
+                "activePath": summary.active_path,
+                "activeProjectPath": summary.active_project_path,
+                "cartridges": summary.cartridges
+            }))
+            .unwrap_or_default();
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+        }
+        "switch" => {
+            let path_arg = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let name_arg = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let target_path = if let Some(p) = path_arg {
+                PathBuf::from(p)
+            } else if let Some(name) = name_arg {
+                let reg = load_registry(&ctx.app_data_dir, &ctx.default_brain_path);
+                let normalized = if name.ends_with(".brain") {
+                    name.to_string()
+                } else {
+                    format!("{}.brain", sanitize_cartridge_slug(name))
+                };
+                if let Some(found) = reg.recent_paths.iter().find(|p| {
+                    PathBuf::from(p)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|fname| {
+                            fname.eq_ignore_ascii_case(name)
+                                || fname.eq_ignore_ascii_case(&normalized)
+                        })
+                }) {
+                    PathBuf::from(found)
+                } else {
+                    cartridges_folder_path(&ctx.app_data_dir).join(&normalized)
+                }
+            } else {
+                return Err((
+                    -32602,
+                    "memory_cartridge switch requires 'path' or 'name'".to_string(),
+                ));
+            };
+
+            let is_default = paths_equal_path(&target_path, &ctx.default_brain_path);
+            let next_db = if is_default {
+                BrainDatabase::open(&target_path)
+            } else {
+                BrainDatabase::open_cartridge(&target_path)
+            }
+            .map_err(|e| (-32000, e.to_string()))?;
+
+            {
+                let mut guard = ctx
+                    .db
+                    .write()
+                    .map_err(|_| (-32000, "database lock poisoned".to_string()))?;
+                *guard = next_db.clone();
+            }
+
+            let mut reg = load_registry(&ctx.app_data_dir, &ctx.default_brain_path);
+            record_recent_path(&mut reg, &target_path, true);
+            if let Some(proj) = project_path {
+                set_project_binding(&mut reg, &target_path, Some(proj));
+            }
+            save_registry(&ctx.app_data_dir, &reg).map_err(|e| (-32000, e.to_string()))?;
+
+            let summary = build_registry_summary(
+                &ctx.app_data_dir,
+                &ctx.default_brain_path,
+                next_db.path(),
+            );
+            emitter.emit_synapse_pulse(&SynapsePulseEvent {
+                query: format!("cartridge:switch:{}", summary.active_name),
+                matched_node_ids: Vec::new(),
+                activated_edge_keys: Vec::new(),
+                estimated_tokens_saved: 0,
+                hits: Vec::new(),
+                source: "mcp".to_string(),
+            });
+
+            let text = serde_json::to_string_pretty(&json!({
+                "action": "switch",
+                "activeName": summary.active_name,
+                "activePath": summary.active_path,
+                "activeProjectPath": summary.active_project_path,
+                "cartridges": summary.cartridges
+            }))
+            .unwrap_or_default();
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
+        }
+        other => Err((-32602, format!("unsupported memory_cartridge action: {other}"))),
     }
 }
 
@@ -649,7 +1141,7 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
 }
 
 /// Runs the MCP JSON-RPC 2.0 server over `stdin`/`stdout` for headless IDE/CLI agents.
-pub async fn run_stdio_server(db: BrainDatabase) -> Result<(), std::io::Error> {
+pub async fn run_stdio_server(ctx: McpServerContext) -> Result<(), std::io::Error> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -661,7 +1153,7 @@ pub async fn run_stdio_server(db: BrainDatabase) -> Result<(), std::io::Error> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(val) => handle_jsonrpc_value(&db, &emitter, val),
+            Ok(val) => handle_jsonrpc_with_context(&ctx, &emitter, val),
             Err(err) => Some(jsonrpc_error(Value::Null, -32700, &format!("Parse error: {err}"))),
         };
 

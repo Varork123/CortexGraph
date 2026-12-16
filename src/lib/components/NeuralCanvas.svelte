@@ -42,12 +42,100 @@
   let pointerY = $state<number>(0);
   let traceExpanded = $state(true);
 
+  // Camera state (world space centered around width/2, height/2)
+  let camX = 0;
+  let camY = 0;
+  let camZoom = 1;
+  let targetCamX = 0;
+  let targetCamY = 0;
+  let targetCamZoom = 1;
+  let zoomDisplay = $state(100);
+  let simAwake = $state(true);
+
   const simMap = new Map<string, GraphNodeSim>();
 
   let draggingId: string | null = null;
   let dragOffsetX = 0;
   let dragOffsetY = 0;
+  let panning = $state(false);
+  let panStartX = 0;
+  let panStartY = 0;
+  let panOriginCamX = 0;
+  let panOriginCamY = 0;
   let pointerMoved = false;
+  let settledFrames = 0;
+  let rafId = 0;
+  let lastSeenCameraNonce = 0;
+
+  function screenToWorld(sx: number, sy: number): { x: number; y: number } {
+    return {
+      x: (sx - width / 2 - camX) / camZoom + width / 2,
+      y: (sy - height / 2 - camY) / camZoom + height / 2,
+    };
+  }
+
+  function scheduleDraw(): void {
+    if (rafId !== 0 || !canvasEl) return;
+    rafId = requestAnimationFrame(loop);
+  }
+
+  function wakePhysics(): void {
+    simAwake = true;
+    settledFrames = 0;
+    scheduleDraw();
+  }
+
+  function resetCamera(): void {
+    targetCamX = 0;
+    targetCamY = 0;
+    targetCamZoom = 1;
+    scheduleDraw();
+  }
+
+  function fitCamera(): void {
+    const visible = brainStore.visibleNodes;
+    if (visible.length === 0) {
+      resetCamera();
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of visible) {
+      const sim = simMap.get(n.id);
+      if (!sim) continue;
+      minX = Math.min(minX, sim.x - sim.radius - 32);
+      maxX = Math.max(maxX, sim.x + sim.radius + 32);
+      minY = Math.min(minY, sim.y - sim.radius - 32);
+      maxY = Math.max(maxY, sim.y + sim.radius + 32);
+    }
+    if (!Number.isFinite(minX)) {
+      resetCamera();
+      return;
+    }
+    const spanW = Math.max(120, maxX - minX);
+    const spanH = Math.max(120, maxY - minY);
+    const fitZoom = Math.max(0.3, Math.min(2.0, Math.min((width - 120) / spanW, (height - 140) / spanH)));
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    targetCamZoom = fitZoom;
+    targetCamX = (width / 2 - midX) * fitZoom;
+    targetCamY = (height / 2 - midY) * fitZoom;
+    scheduleDraw();
+  }
+
+  function zoomBy(factor: number): void {
+    const nextZoom = Math.max(0.25, Math.min(3.2, targetCamZoom * factor));
+    const sx = width / 2;
+    const sy = height / 2;
+    const wx = (sx - width / 2 - targetCamX) / targetCamZoom + width / 2;
+    const wy = (sy - height / 2 - targetCamY) / targetCamZoom + height / 2;
+    targetCamZoom = nextZoom;
+    targetCamX = sx - width / 2 - (wx - width / 2) * nextZoom;
+    targetCamY = sy - height / 2 - (wy - height / 2) * nextZoom;
+    scheduleDraw();
+  }
 
   function ensureSimNodes(nodes: MemoryNode[]): void {
     const activeIds = new Set(nodes.map((n) => n.id));
@@ -81,7 +169,7 @@
     });
   }
 
-  function stepPhysics(visibleIds: Set<string>): void {
+  function stepPhysics(visibleIds: Set<string>): boolean {
     const nodes = brainStore.nodes;
     const edges = brainStore.edges;
     ensureSimNodes(nodes);
@@ -94,61 +182,73 @@
 
     const cx = width / 2;
     const cy = height / 2;
-
-    // Pairwise Coulomb repulsion across visible nodes
-    for (let i = 0; i < sims.length; i += 1) {
-      const a = sims[i];
-      if (!a) continue;
-      for (let j = i + 1; j < sims.length; j += 1) {
-        const b = sims[j];
-        if (!b) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const distSq = dx * dx + dy * dy + 0.01;
-        const dist = Math.sqrt(distSq);
-        const force = 5200 / distSq;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        if (a.id !== draggingId) {
-          a.vx -= fx;
-          a.vy -= fy;
-        }
-        if (b.id !== draggingId) {
-          b.vx += fx;
-          b.vy += fy;
-        }
-      }
-    }
-
-    // Hooke spring attraction along visible synapses
-    for (const edge of edges) {
-      if (!visibleIds.has(edge.sourceId) || !visibleIds.has(edge.targetId)) continue;
-      const a = simMap.get(edge.sourceId);
-      const b = simMap.get(edge.targetId);
-      if (!a || !b) continue;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-      const targetLength = 155 - edge.weight * 40;
-      const stretch = (dist - targetLength) * (0.014 + edge.weight * 0.01);
-      const fx = (dx / dist) * stretch;
-      const fy = (dy / dist) * stretch;
-
-      if (a.id !== draggingId) {
-        a.vx += fx;
-        a.vy += fy;
-      }
-      if (b.id !== draggingId) {
-        b.vx -= fx;
-        b.vy -= fy;
-      }
-    }
-
     const highlighted = new Set(brainStore.highlightedNodeIds);
     const searchMatched = new Set(brainStore.searchMatchedIds);
+    let anyActivating = false;
+
+    if (simAwake) {
+      // Pairwise Coulomb repulsion across visible nodes
+      for (let i = 0; i < sims.length; i += 1) {
+        const a = sims[i];
+        if (!a) continue;
+        for (let j = i + 1; j < sims.length; j += 1) {
+          const b = sims[j];
+          if (!b) continue;
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const distSq = dx * dx + dy * dy + 0.01;
+          const dist = Math.sqrt(distSq);
+          const force = 5600 / distSq;
+          const fx = (dx / dist) * force;
+          const fy = (dy / dist) * force;
+          if (a.id !== draggingId) {
+            a.vx -= fx;
+            a.vy -= fy;
+          }
+          if (b.id !== draggingId) {
+            b.vx += fx;
+            b.vy += fy;
+          }
+        }
+      }
+
+      // Hooke spring attraction along visible synapses
+      for (const edge of edges) {
+        if (!visibleIds.has(edge.sourceId) || !visibleIds.has(edge.targetId)) continue;
+        const a = simMap.get(edge.sourceId);
+        const b = simMap.get(edge.targetId);
+        if (!a || !b) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const targetLength = 165 - edge.weight * 42;
+        const stretch = (dist - targetLength) * (0.014 + edge.weight * 0.01);
+        const fx = (dx / dist) * stretch;
+        const fy = (dy / dist) * stretch;
+
+        if (a.id !== draggingId) {
+          a.vx += fx;
+          a.vy += fy;
+        }
+        if (b.id !== draggingId) {
+          b.vx -= fx;
+          b.vy -= fy;
+        }
+      }
+    }
+
+    let maxSpeedSq = 0;
     for (const sim of sims) {
       const isActive = highlighted.has(sim.id) || searchMatched.has(sim.id);
-      sim.activation += ((isActive ? 1 : 0) - sim.activation) * 0.14;
+      const targetAct = isActive ? 1 : 0;
+      if (Math.abs(targetAct - sim.activation) > 0.005) {
+        sim.activation += (targetAct - sim.activation) * 0.14;
+        anyActivating = true;
+      } else {
+        sim.activation = targetAct;
+      }
+
+      if (!simAwake) continue;
 
       if (sim.id === draggingId) {
         sim.vx = 0;
@@ -156,25 +256,66 @@
         continue;
       }
 
-      sim.vx += (cx - sim.x) * 0.0045;
-      sim.vy += (cy - sim.y) * 0.0045;
-      sim.vx *= 0.86;
-      sim.vy *= 0.86;
-      sim.x = Math.max(40, Math.min(width - 40, sim.x + sim.vx));
-      sim.y = Math.max(40, Math.min(height - 40, sim.y + sim.vy));
+      sim.vx += (cx - sim.x) * 0.0042;
+      sim.vy += (cy - sim.y) * 0.0042;
+      sim.vx *= 0.85;
+      sim.vy *= 0.85;
+      sim.x = Math.max(cx - 3200, Math.min(cx + 3200, sim.x + sim.vx));
+      sim.y = Math.max(cy - 3200, Math.min(cy + 3200, sim.y + sim.vy));
+
+      const speedSq = sim.vx * sim.vx + sim.vy * sim.vy;
+      if (speedSq > maxSpeedSq) {
+        maxSpeedSq = speedSq;
+      }
     }
+
+    if (simAwake && !draggingId) {
+      if (maxSpeedSq < 0.003) {
+        settledFrames += 1;
+        if (settledFrames > 24) {
+          simAwake = false;
+          for (const sim of sims) {
+            sim.vx = 0;
+            sim.vy = 0;
+          }
+        }
+      } else {
+        settledFrames = 0;
+      }
+    }
+
+    return simAwake || anyActivating;
   }
 
-  function renderFrame(now: number): void {
+  function stepCamera(): boolean {
+    const dx = targetCamX - camX;
+    const dy = targetCamY - camY;
+    const dz = targetCamZoom - camZoom;
+    if (Math.abs(dx) < 0.15 && Math.abs(dy) < 0.15 && Math.abs(dz) < 0.0005) {
+      camX = targetCamX;
+      camY = targetCamY;
+      camZoom = targetCamZoom;
+      zoomDisplay = Math.round(camZoom * 100);
+      return false;
+    }
+    camX += dx * 0.24;
+    camY += dy * 0.24;
+    camZoom += dz * 0.24;
+    zoomDisplay = Math.round(camZoom * 100);
+    return true;
+  }
+
+  function renderFrame(now: number): boolean {
     const canvas = canvasEl;
-    if (!canvas) return;
+    if (!canvas) return false;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) return false;
 
     const visibleNodes = brainStore.visibleNodes;
     const visibleIds = new Set(visibleNodes.map((n) => n.id));
 
-    stepPhysics(visibleIds);
+    const physicsActive = stepPhysics(visibleIds);
+    const cameraActive = stepCamera();
     brainStore.pruneExpiredPulses(now);
 
     const dpr = window.devicePixelRatio || 1;
@@ -189,22 +330,29 @@
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
 
-    // Subtle neural background grid
+    // Subtle parallax neural background grid
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.04)';
     ctx.lineWidth = 1;
-    const step = 48;
-    for (let x = 0; x < width; x += step) {
+    const gridStep = Math.max(20, 48 * camZoom);
+    const offsetX = (((width / 2 + camX) % gridStep) + gridStep) % gridStep;
+    const offsetY = (((height / 2 + camY) % gridStep) + gridStep) % gridStep;
+    for (let x = offsetX; x < width; x += gridStep) {
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, height);
       ctx.stroke();
     }
-    for (let y = 0; y < height; y += step) {
+    for (let y = offsetY; y < height; y += gridStep) {
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(width, y);
       ctx.stroke();
     }
+
+    // Apply camera pan & zoom transform in world space
+    ctx.translate(width / 2 + camX, height / 2 + camY);
+    ctx.scale(camZoom, camZoom);
+    ctx.translate(-width / 2, -height / 2);
 
     const selectedId = brainStore.selectedNodeId;
     const highlighted = new Set(brainStore.highlightedNodeIds);
@@ -368,25 +516,42 @@
     }
 
     ctx.restore();
+    return (
+      physicsActive ||
+      cameraActive ||
+      brainStore.pulses.length > 0 ||
+      draggingId !== null ||
+      panning ||
+      contradictions.size > 0
+    );
   }
 
-  function findVisibleNodeAt(x: number, y: number): GraphNodeSim | null {
+  function loop(now: number): void {
+    rafId = 0;
+    const keepAnimating = renderFrame(now);
+    if (keepAnimating) {
+      rafId = requestAnimationFrame(loop);
+    }
+  }
+
+  function findVisibleNodeAt(wx: number, wy: number): GraphNodeSim | null {
     const visible = brainStore.visibleNodes;
+    const pad = 8 / Math.max(0.4, camZoom);
     for (let i = visible.length - 1; i >= 0; i -= 1) {
       const node = visible[i];
       if (!node) continue;
       const sim = simMap.get(node.id);
       if (!sim) continue;
-      const dx = x - sim.x;
-      const dy = y - sim.y;
-      if (dx * dx + dy * dy <= (sim.radius + 8) * (sim.radius + 8)) {
+      const dx = wx - sim.x;
+      const dy = wy - sim.y;
+      if (dx * dx + dy * dy <= (sim.radius + pad) * (sim.radius + pad)) {
         return sim;
       }
     }
     return null;
   }
 
-  function getCanvasCoords(event: PointerEvent): { x: number; y: number } {
+  function getCanvasCoords(event: PointerEvent | WheelEvent): { x: number; y: number } {
     const rect = canvasEl?.getBoundingClientRect();
     if (!rect) return { x: 0, y: 0 };
     return {
@@ -396,39 +561,70 @@
   }
 
   function handlePointerDown(event: PointerEvent): void {
-    const { x, y } = getCanvasCoords(event);
-    pointerX = x;
-    pointerY = y;
-    const hit = findVisibleNodeAt(x, y);
+    const { x: sx, y: sy } = getCanvasCoords(event);
+    const { x: wx, y: wy } = screenToWorld(sx, sy);
+    pointerX = wx;
+    pointerY = wy;
+    const hit = findVisibleNodeAt(wx, wy);
     pointerMoved = false;
     if (hit) {
       draggingId = hit.id;
-      dragOffsetX = hit.x - x;
-      dragOffsetY = hit.y - y;
+      dragOffsetX = hit.x - wx;
+      dragOffsetY = hit.y - wy;
       canvasEl?.setPointerCapture(event.pointerId);
+      wakePhysics();
     } else if (brainStore.linkingFromNodeId) {
       brainStore.cancelCanvasLink();
+      scheduleDraw();
     } else {
-      brainStore.selectNode(null);
+      panning = true;
+      panStartX = sx;
+      panStartY = sy;
+      panOriginCamX = targetCamX;
+      panOriginCamY = targetCamY;
+      canvasEl?.setPointerCapture(event.pointerId);
+      scheduleDraw();
     }
   }
 
   function handlePointerMove(event: PointerEvent): void {
-    const { x, y } = getCanvasCoords(event);
-    pointerX = x;
-    pointerY = y;
+    const { x: sx, y: sy } = getCanvasCoords(event);
+    const { x: wx, y: wy } = screenToWorld(sx, sy);
+    pointerX = wx;
+    pointerY = wy;
     if (draggingId) {
       const sim = simMap.get(draggingId);
       if (sim) {
         pointerMoved = true;
-        sim.x = Math.max(32, Math.min(width - 32, x + dragOffsetX));
-        sim.y = Math.max(32, Math.min(height - 32, y + dragOffsetY));
+        sim.x = wx + dragOffsetX;
+        sim.y = wy + dragOffsetY;
+        wakePhysics();
       }
       return;
     }
 
-    const hit = findVisibleNodeAt(x, y);
-    hoveredNodeId = hit ? hit.id : null;
+    if (panning) {
+      const dx = sx - panStartX;
+      const dy = sy - panStartY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+        pointerMoved = true;
+      }
+      camX = panOriginCamX + dx;
+      camY = panOriginCamY + dy;
+      targetCamX = camX;
+      targetCamY = camY;
+      scheduleDraw();
+      return;
+    }
+
+    const hit = findVisibleNodeAt(wx, wy);
+    const nextHover = hit ? hit.id : null;
+    if (nextHover !== hoveredNodeId) {
+      hoveredNodeId = nextHover;
+      scheduleDraw();
+    } else if (brainStore.linkingFromNodeId) {
+      scheduleDraw();
+    }
   }
 
   function handlePointerUp(event: PointerEvent): void {
@@ -444,8 +640,58 @@
       if (canvasEl?.hasPointerCapture(event.pointerId)) {
         canvasEl.releasePointerCapture(event.pointerId);
       }
+      scheduleDraw();
+      return;
+    }
+
+    if (panning) {
+      panning = false;
+      if (!pointerMoved) {
+        brainStore.selectNode(null);
+      }
+      if (canvasEl?.hasPointerCapture(event.pointerId)) {
+        canvasEl.releasePointerCapture(event.pointerId);
+      }
+      scheduleDraw();
     }
   }
+
+  function handleWheel(event: WheelEvent): void {
+    event.preventDefault();
+    const { x: sx, y: sy } = getCanvasCoords(event);
+    const factor = event.deltaY < 0 ? 1.12 : 0.89;
+    const nextZoom = Math.max(0.25, Math.min(3.2, targetCamZoom * factor));
+    const wx = (sx - width / 2 - targetCamX) / targetCamZoom + width / 2;
+    const wy = (sy - height / 2 - targetCamY) / targetCamZoom + height / 2;
+    targetCamZoom = nextZoom;
+    targetCamX = sx - width / 2 - (wx - width / 2) * nextZoom;
+    targetCamY = sy - height / 2 - (wy - height / 2) * nextZoom;
+    scheduleDraw();
+  }
+
+  $effect(() => {
+    void brainStore.nodes.length;
+    void brainStore.edges.length;
+    void brainStore.layerFilter;
+    wakePhysics();
+  });
+
+  $effect(() => {
+    void brainStore.selectedNodeId;
+    void brainStore.canvasSearch;
+    void brainStore.highlightedNodeIds.length;
+    void brainStore.pulses.length;
+    void brainStore.linkingFromNodeId;
+    scheduleDraw();
+  });
+
+  $effect(() => {
+    const nonce = brainStore.cameraResetNonce;
+    if (nonce > lastSeenCameraNonce) {
+      lastSeenCameraNonce = nonce;
+      resetCamera();
+    }
+  });
 
   $effect(() => {
     const container = containerEl;
@@ -456,19 +702,16 @@
       if (!entry) return;
       width = Math.max(320, Math.floor(entry.contentRect.width));
       height = Math.max(240, Math.floor(entry.contentRect.height));
+      scheduleDraw();
     });
     observer.observe(container);
 
-    let rafId = 0;
-    const loop = (now: number): void => {
-      renderFrame(now);
-      rafId = requestAnimationFrame(loop);
-    };
-    rafId = requestAnimationFrame(loop);
+    scheduleDraw();
 
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape' && brainStore.linkingFromNodeId) {
         brainStore.cancelCanvasLink();
+        scheduleDraw();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -476,7 +719,10 @@
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       observer.disconnect();
-      cancelAnimationFrame(rafId);
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
     };
   });
 </script>
@@ -484,11 +730,16 @@
 <div bind:this={containerEl} class="relative h-full w-full overflow-hidden bg-[#06080d]">
   <canvas
     bind:this={canvasEl}
-    class="block h-full w-full touch-none {hoveredNodeId ? 'cursor-pointer' : 'cursor-default'}"
+    class="block h-full w-full touch-none {hoveredNodeId
+      ? 'cursor-pointer'
+      : panning
+        ? 'cursor-grabbing'
+        : 'cursor-grab'}"
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
     onpointercancel={handlePointerUp}
+    onwheel={handleWheel}
   ></canvas>
 
   <!-- Top-left Layer Filters + Live Node Highlight Search -->
@@ -681,6 +932,55 @@
       {/if}
     </div>
   {/if}
+
+  <!-- Top-right Camera Zoom / Pan / Sleep Indicator -->
+  <div
+    class="absolute right-4 top-3 z-10 flex items-center gap-1 rounded-xl border border-slate-800/90 bg-[#0c101a]/88 px-2 py-1 text-[11px] text-slate-300 backdrop-blur-md"
+  >
+    <span
+      class="mr-1 flex items-center gap-1 font-mono text-[10px] {simAwake
+        ? 'text-cyan-300'
+        : 'text-slate-500'}"
+      title={simAwake ? 'Физика графа активна' : 'Физика в спящем режиме (CPU 0%)'}
+    >
+      <span class="h-1.5 w-1.5 rounded-full {simAwake ? 'bg-cyan-400' : 'bg-slate-600'}"></span>
+      {simAwake ? 'live' : 'idle'}
+    </span>
+    <div class="h-3.5 w-px bg-slate-800"></div>
+    <button
+      type="button"
+      onclick={() => zoomBy(0.85)}
+      class="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+      title="Отдалить"
+    >
+      −
+    </button>
+    <span class="w-10 text-center font-mono text-[10px] text-slate-200">{zoomDisplay}%</span>
+    <button
+      type="button"
+      onclick={() => zoomBy(1.18)}
+      class="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+      title="Приблизить"
+    >
+      +
+    </button>
+    <button
+      type="button"
+      onclick={fitCamera}
+      class="rounded px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-cyan-200"
+      title="Уместить весь граф в экран"
+    >
+      Fit
+    </button>
+    <button
+      type="button"
+      onclick={resetCamera}
+      class="rounded px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-cyan-200"
+      title="Сбросить камеру (100%)"
+    >
+      Сброс
+    </button>
+  </div>
 
   <!-- Compact Legend -->
   <div

@@ -97,61 +97,66 @@
   class="flex h-full w-88 shrink-0 flex-col border-l border-slate-800/80 bg-[#0c101a]/95 text-slate-100 backdrop-blur-md"
 >
   {#if node}
-    <div class="flex items-center justify-between border-b border-slate-800/80 px-4 py-3">
-      <div>
-        <p class="text-[11px] font-medium tracking-wider text-cyan-400 uppercase">Инспектор нейрона</p>
-        <p class="font-mono text-[11px] text-slate-400">{node.id}</p>
-      </div>
-      <div class="flex items-center gap-1.5">
-        <div class="flex rounded-lg border border-slate-800 bg-[#06080d] p-0.5 text-[10px]">
+    <div class="shrink-0 space-y-2.5 border-b border-slate-800/80 bg-[#0c101a] px-4 py-3">
+      <div class="flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <p class="text-[11px] font-medium tracking-wider text-cyan-400 uppercase">Инспектор нейрона</p>
+          <p class="truncate font-mono text-[11px] text-slate-400">{node.id}</p>
+        </div>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <div class="flex rounded-lg border border-slate-800 bg-[#06080d] p-0.5 text-[10px]">
+            <button
+              type="button"
+              onclick={() => (viewMode = 'read')}
+              class="rounded-md px-2 py-0.5 font-medium transition {viewMode === 'read'
+                ? 'bg-cyan-500/20 text-cyan-200'
+                : 'text-slate-400 hover:text-slate-200'}"
+            >
+              Read
+            </button>
+            <button
+              type="button"
+              onclick={() => (viewMode = 'edit')}
+              class="rounded-md px-2 py-0.5 font-medium transition {viewMode === 'edit'
+                ? 'bg-cyan-500/20 text-cyan-200'
+                : 'text-slate-400 hover:text-slate-200'}"
+            >
+              Edit
+            </button>
+          </div>
           <button
             type="button"
-            onclick={() => (viewMode = 'read')}
-            class="rounded-md px-2 py-0.5 font-medium transition {viewMode === 'read'
-              ? 'bg-cyan-500/20 text-cyan-200'
-              : 'text-slate-400 hover:text-slate-200'}"
+            onclick={() => brainStore.selectNode(null)}
+            class="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
           >
-            Read
-          </button>
-          <button
-            type="button"
-            onclick={() => (viewMode = 'edit')}
-            class="rounded-md px-2 py-0.5 font-medium transition {viewMode === 'edit'
-              ? 'bg-cyan-500/20 text-cyan-200'
-              : 'text-slate-400 hover:text-slate-200'}"
-          >
-            Edit
+            Закрыть
           </button>
         </div>
-        <button
-          type="button"
-          onclick={() => brainStore.selectNode(null)}
-          class="rounded-md px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+      </div>
+
+      <div class="flex items-start justify-between gap-2 border-t border-slate-800/60 pt-2.5">
+        <h2
+          class="min-w-0 flex-1 text-sm font-semibold leading-snug text-slate-50"
+          title={node.title}
         >
-          Закрыть
-        </button>
+          {node.title}
+        </h2>
+        <span
+          class="shrink-0 rounded-md px-2 py-0.5 font-mono text-[10px] uppercase {node.nodeType === 'core'
+            ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
+            : node.nodeType === 'semantic'
+              ? 'bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/30'
+              : node.nodeType === 'episodic'
+                ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
+                : 'bg-slate-800 text-slate-400'}"
+        >
+          {node.nodeType}{node.pinned ? ' · pinned' : ''}
+        </span>
       </div>
     </div>
 
     <div class="flex-1 space-y-4 overflow-y-auto p-4">
-      {#if viewMode === 'read'}
-        <div class="space-y-2">
-          <div class="flex items-start justify-between gap-2">
-            <h2 class="text-sm font-semibold leading-snug text-slate-50">{node.title}</h2>
-            <span
-              class="shrink-0 rounded-md px-2 py-0.5 font-mono text-[10px] uppercase {node.nodeType === 'core'
-                ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
-                : node.nodeType === 'semantic'
-                  ? 'bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/30'
-                  : node.nodeType === 'episodic'
-                    ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
-                    : 'bg-slate-800 text-slate-400'}"
-            >
-              {node.nodeType}{node.pinned ? ' · pinned' : ''}
-            </span>
-          </div>
-        </div>
-      {:else}
+      {#if viewMode === 'edit'}
         <label class="block space-y-1">
           <span class="text-xs font-medium text-slate-300">Заголовок</span>
           <input

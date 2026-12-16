@@ -187,7 +187,13 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
                     relinked_edges += 1;
                 }
 
-                let key = (mapped_src.clone(), mapped_dst.clone(), edge.relation.as_str());
+                let fwd_key = (mapped_src.clone(), mapped_dst.clone(), edge.relation.as_str());
+                let rev_key = (mapped_dst.clone(), mapped_src.clone(), edge.relation.as_str());
+                let key = if combined.contains_key(&rev_key) {
+                    rev_key
+                } else {
+                    fwd_key
+                };
                 combined
                     .entry(key)
                     .and_modify(|existing| {

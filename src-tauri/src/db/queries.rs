@@ -881,19 +881,23 @@ pub fn commit_node(
 
         if let Some(target_id) = input.link_to_id.as_ref().filter(|s| !s.is_empty()) {
             let rel = input.relation.unwrap_or(EdgeRelation::RelatesTo);
-            if let Some(edge) = insert_edge_tx(&tx, &node.id, target_id, rel, 0.80, now)? {
-                already_linked_ids.insert(target_id.clone());
-                created_edges.push(edge);
-                if let Some(target_node) = existing_map.get(target_id) {
-                    linked_nodes.push(LinkedNodeSummary {
-                        id: target_node.id.clone(),
-                        title: target_node.title.clone(),
-                        node_type: target_node.node_type,
-                        relation: rel,
-                        weight: 0.80,
-                        similarity: 1.0,
-                        reason: "Явная связь при создании".to_string(),
-                    });
+            if !already_linked_ids.contains(target_id)
+                || input.relation.is_some_and(|explicit| explicit != EdgeRelation::Contradicts)
+            {
+                if let Some(edge) = insert_edge_tx(&tx, &node.id, target_id, rel, 0.80, now)? {
+                    already_linked_ids.insert(target_id.clone());
+                    created_edges.push(edge);
+                    if let Some(target_node) = existing_map.get(target_id) {
+                        linked_nodes.push(LinkedNodeSummary {
+                            id: target_node.id.clone(),
+                            title: target_node.title.clone(),
+                            node_type: target_node.node_type,
+                            relation: rel,
+                            weight: 0.80,
+                            similarity: 1.0,
+                            reason: "Явная связь при создании".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -1785,14 +1789,56 @@ pub(crate) fn insert_edge_tx(
     if source_id == target_id {
         return Ok(None);
     }
+
+    // Check both directions (source->target and target->source) so identical edges
+    // between the same pair of nodes are never duplicated; update max weight instead.
+    let existing: Option<(String, String, f64, i64)> = conn
+        .query_row(
+            r#"
+            SELECT source_id, target_id, weight, fire_count
+            FROM edges
+            WHERE relation = ?3
+              AND ((source_id = ?1 AND target_id = ?2)
+                OR (source_id = ?2 AND target_id = ?1))
+            ORDER BY CASE WHEN source_id = ?1 AND target_id = ?2 THEN 0 ELSE 1 END,
+                     weight DESC
+            LIMIT 1
+            "#,
+            params![source_id, target_id, relation.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    if let Some((ex_src, ex_dst, ex_weight, ex_fires)) = existing {
+        let next_weight = ex_weight.max(weight);
+        let next_fires = ex_fires.saturating_add(1);
+        conn.execute(
+            r#"
+            UPDATE edges
+            SET weight = ?4,
+                fire_count = ?5,
+                last_fired_at = ?6
+            WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3
+            "#,
+            params![ex_src, ex_dst, relation.as_str(), next_weight, next_fires, now],
+        )
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        return Ok(Some(MemoryEdgeRecord {
+            source_id: ex_src,
+            target_id: ex_dst,
+            relation,
+            weight: next_weight,
+            fire_count: next_fires.max(0) as u64,
+            last_fired_at: now,
+        }));
+    }
+
     conn.execute(
         r#"
         INSERT INTO edges (source_id, target_id, relation, weight, fire_count, last_fired_at)
         VALUES (?1, ?2, ?3, ?4, 1, ?5)
-        ON CONFLICT(source_id, target_id, relation) DO UPDATE SET
-            weight = MAX(edges.weight, excluded.weight),
-            fire_count = edges.fire_count + 1,
-            last_fired_at = excluded.last_fired_at
         "#,
         params![source_id, target_id, relation.as_str(), weight, now],
     )

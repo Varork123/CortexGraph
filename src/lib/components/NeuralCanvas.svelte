@@ -2,6 +2,8 @@
   import { brainStore } from '../stores/brainStore.svelte';
   import type { GraphNodeSim, LayerFilter, MemoryNode, NodeType } from '../types/graph';
 
+  const MAX_CANVAS_LABEL_CHARS = 36;
+
   const LAYER_FILTERS: Array<{ id: LayerFilter; label: string }> = [
     { id: 'all', label: 'all' },
     { id: 'core', label: 'core' },
@@ -53,6 +55,30 @@
   let simAwake = $state(true);
 
   const simMap = new Map<string, GraphNodeSim>();
+  const labelWidthCache = new Map<string, { title: string; width: number }>();
+
+  function truncateLabel(title: string, maxLen = MAX_CANVAS_LABEL_CHARS): string {
+    const trimmed = title.trim();
+    if (trimmed.length <= maxLen) return trimmed;
+    return `${trimmed.slice(0, maxLen - 3).trimEnd()}...`;
+  }
+
+  function estimateLabelWidth(node: MemoryNode): number {
+    const cached = labelWidthCache.get(node.id);
+    if (cached && cached.title === node.title) {
+      return cached.width;
+    }
+    const display = truncateLabel(node.title);
+    const ctx = canvasEl?.getContext('2d');
+    let measured = display.length * 6.5;
+    if (ctx) {
+      ctx.font = '500 11px ui-sans-serif, system-ui, sans-serif';
+      measured = ctx.measureText(display).width;
+    }
+    const padded = Math.max(64, measured + 16);
+    labelWidthCache.set(node.id, { title: node.title, width: padded });
+    return padded;
+  }
 
   let draggingId: string | null = null;
   let dragOffsetX = 0;
@@ -105,10 +131,10 @@
     for (const n of visible) {
       const sim = simMap.get(n.id);
       if (!sim) continue;
-      minX = Math.min(minX, sim.x - sim.radius - 32);
-      maxX = Math.max(maxX, sim.x + sim.radius + 32);
-      minY = Math.min(minY, sim.y - sim.radius - 32);
-      maxY = Math.max(maxY, sim.y + sim.radius + 32);
+      minX = Math.min(minX, sim.x - sim.radius - 115);
+      maxX = Math.max(maxX, sim.x + sim.radius + 115);
+      minY = Math.min(minY, sim.y - sim.radius - 40);
+      maxY = Math.max(maxY, sim.y + sim.radius + 48);
     }
     if (!Number.isFinite(minX)) {
       resetCamera();
@@ -116,7 +142,7 @@
     }
     const spanW = Math.max(120, maxX - minX);
     const spanH = Math.max(120, maxY - minY);
-    const fitZoom = Math.max(0.3, Math.min(2.0, Math.min((width - 120) / spanW, (height - 140) / spanH)));
+    const fitZoom = Math.max(0.28, Math.min(2.0, Math.min((width - 100) / spanW, (height - 170) / spanH)));
     const midX = (minX + maxX) / 2;
     const midY = (minY + maxY) / 2;
     targetCamZoom = fitZoom;
@@ -142,15 +168,17 @@
     for (const key of simMap.keys()) {
       if (!activeIds.has(key)) {
         simMap.delete(key);
+        labelWidthCache.delete(key);
       }
     }
 
     const cx = width / 2;
     const cy = height / 2;
+    const ringScale = nodes.length > 12 ? 1.35 : 1.0;
     nodes.forEach((node, idx) => {
       if (!simMap.has(node.id)) {
         const angle = (idx / Math.max(1, nodes.length)) * Math.PI * 2;
-        const radiusDist = node.nodeType === 'core' ? 95 : 175 + (idx % 3) * 35;
+        const radiusDist = (node.nodeType === 'core' ? 130 : 225 + (idx % 4) * 46) * ringScale;
         simMap.set(node.id, {
           id: node.id,
           x: cx + Math.cos(angle) * radiusDist,
@@ -175,9 +203,14 @@
     ensureSimNodes(nodes);
 
     const sims: GraphNodeSim[] = [];
-    for (const id of visibleIds) {
-      const sim = simMap.get(id);
-      if (sim) sims.push(sim);
+    const nodeHalfW = new Map<string, number>();
+    for (const node of brainStore.visibleNodes) {
+      if (!visibleIds.has(node.id)) continue;
+      const sim = simMap.get(node.id);
+      if (sim) {
+        sims.push(sim);
+        nodeHalfW.set(node.id, Math.max(sim.radius + 16, estimateLabelWidth(node) * 0.5 + 8));
+      }
     }
 
     const cx = width / 2;
@@ -187,20 +220,46 @@
     let anyActivating = false;
 
     if (simAwake) {
-      // Pairwise Coulomb repulsion across visible nodes
+      // Pairwise Coulomb repulsion + label-box collision avoidance across visible nodes
       for (let i = 0; i < sims.length; i += 1) {
         const a = sims[i];
         if (!a) continue;
+        const aHalfW = nodeHalfW.get(a.id) ?? 64;
+        const aHalfH = a.radius + 20;
         for (let j = i + 1; j < sims.length; j += 1) {
           const b = sims[j];
           if (!b) continue;
+          const bHalfW = nodeHalfW.get(b.id) ?? 64;
+          const bHalfH = b.radius + 20;
+
           const dx = b.x - a.x;
           const dy = b.y - a.y;
           const distSq = dx * dx + dy * dy + 0.01;
           const dist = Math.sqrt(distSq);
-          const force = 5600 / distSq;
-          const fx = (dx / dist) * force;
-          const fy = (dy / dist) * force;
+          const force = Math.min(18, 24000 / distSq);
+          let fx = (dx / dist) * force;
+          let fy = (dy / dist) * force;
+
+          // Label-aware bounding-box separation so 15-30 node titles stay legible
+          const minDx = aHalfW + bHalfW + 12;
+          const minDy = aHalfH + bHalfH + 10;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+          if (absDx < minDx && absDy < minDy) {
+            const overlapX = minDx - absDx;
+            const overlapY = minDy - absDy;
+            if (absDx < 1 && absDy < 1) {
+              fx += 1.5;
+              fy += 1.5;
+            } else if (overlapY * 1.35 < overlapX) {
+              const dirY = dy >= 0 ? 1 : -1;
+              fy += dirY * Math.min(overlapY, 24) * 0.14;
+            } else {
+              const dirX = dx >= 0 ? 1 : -1;
+              fx += dirX * Math.min(overlapX, 28) * 0.11;
+            }
+          }
+
           if (a.id !== draggingId) {
             a.vx -= fx;
             a.vy -= fy;
@@ -221,8 +280,8 @@
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        const targetLength = 165 - edge.weight * 42;
-        const stretch = (dist - targetLength) * (0.014 + edge.weight * 0.01);
+        const targetLength = 240 - edge.weight * 55;
+        const stretch = (dist - targetLength) * (0.011 + edge.weight * 0.008);
         const fx = (dx / dist) * stretch;
         const fy = (dy / dist) * stretch;
 
@@ -256,8 +315,8 @@
         continue;
       }
 
-      sim.vx += (cx - sim.x) * 0.0042;
-      sim.vy += (cy - sim.y) * 0.0042;
+      sim.vx += (cx - sim.x) * 0.0022;
+      sim.vy += (cy - sim.y) * 0.0022;
       sim.vx *= 0.85;
       sim.vy *= 0.85;
       sim.x = Math.max(cx - 3200, Math.min(cx + 3200, sim.x + sim.vx));
@@ -505,14 +564,76 @@
         ctx.stroke();
       }
 
-      ctx.font = isSelected
-        ? '600 12px ui-sans-serif, system-ui, sans-serif'
-        : '500 11px ui-sans-serif, system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = isSelected || isHovered || isSearchHit ? '#f8fafc' : 'rgba(226, 232, 240, 0.85)';
-      ctx.fillText(node.title, sim.x, sim.y + r + 15);
-
       ctx.restore();
+    }
+
+    // Draw node labels in two passes (regular first, selected/hovered last) with backdrop pills
+    for (let pass = 0; pass < 2; pass += 1) {
+      for (const node of visibleNodes) {
+        const isSelected = node.id === selectedId;
+        const isHovered = node.id === hoveredNodeId;
+        const isPriority = isSelected || isHovered;
+        if ((pass === 0 && isPriority) || (pass === 1 && !isPriority)) {
+          continue;
+        }
+
+        const sim = simMap.get(node.id);
+        if (!sim) continue;
+
+        const isSearchHit = searchMatched.has(node.id);
+        const isContradiction = contradictions.has(node.id);
+
+        let opacity = Math.max(0.24, Math.min(1, 0.25 + node.retention * 0.75));
+        if (hasSearchQuery && !isSearchHit && !isSelected && !isHovered) {
+          opacity *= 0.28;
+        }
+
+        const r = sim.radius + (isSelected ? 3 : isHovered ? 2 : 0) + sim.activation * 3;
+        const labelText = isHovered ? node.title : truncateLabel(node.title);
+
+        ctx.save();
+        ctx.globalAlpha = isHovered ? 1 : opacity;
+        ctx.font =
+          isSelected || isHovered
+            ? '600 12px ui-sans-serif, system-ui, sans-serif'
+            : '500 11px ui-sans-serif, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        const textWidth = ctx.measureText(labelText).width;
+        const padX = 7;
+        const boxH = isSelected || isHovered ? 20 : 18;
+        const boxW = textWidth + padX * 2;
+        const labelCenterY = sim.y + r + 14;
+        const boxX = sim.x - boxW / 2;
+        const boxY = labelCenterY - boxH / 2;
+
+        ctx.beginPath();
+        ctx.roundRect(boxX, boxY, boxW, boxH, 5);
+        ctx.fillStyle = isHovered
+          ? 'rgba(6, 8, 13, 0.94)'
+          : isSelected
+            ? 'rgba(6, 8, 13, 0.90)'
+            : 'rgba(6, 8, 13, 0.80)';
+        ctx.fill();
+
+        if (isHovered || isSelected || isContradiction || isSearchHit) {
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = isContradiction
+            ? 'rgba(251, 113, 133, 0.55)'
+            : isSearchHit
+              ? 'rgba(251, 191, 36, 0.55)'
+              : isSelected
+                ? 'rgba(248, 250, 252, 0.35)'
+                : 'rgba(34, 211, 238, 0.5)';
+          ctx.stroke();
+        }
+
+        ctx.fillStyle =
+          isSelected || isHovered || isSearchHit ? '#f8fafc' : 'rgba(226, 232, 240, 0.90)';
+        ctx.fillText(labelText, sim.x, labelCenterY);
+        ctx.restore();
+      }
     }
 
     ctx.restore();
@@ -742,50 +863,74 @@
     onwheel={handleWheel}
   ></canvas>
 
-  <!-- Top-left Layer Filters + Live Node Highlight Search -->
-  <div
-    class="absolute left-4 top-3 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-slate-800/90 bg-[#0c101a]/88 p-1.5 backdrop-blur-md"
-  >
-    <div class="flex items-center gap-1">
-      {#each LAYER_FILTERS as filter}
-        <button
-          type="button"
-          onclick={() => brainStore.setLayerFilter(filter.id)}
-          class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.layerFilter === filter.id
-            ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
-            : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
-        >
-          {filter.label}
-          <span class="ml-0.5 font-mono text-[10px] opacity-70">
-            {brainStore.layerCounts[filter.id]}
+  <!-- Top-left Layer Filters + Live Node Highlight Search + Layer Legend -->
+  <div class="pointer-events-none absolute left-4 top-3 z-10 flex flex-col items-start gap-2">
+    <div
+      class="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-slate-800/90 bg-[#0c101a]/88 p-1.5 backdrop-blur-md"
+    >
+      <div class="flex items-center gap-1">
+        {#each LAYER_FILTERS as filter}
+          <button
+            type="button"
+            onclick={() => brainStore.setLayerFilter(filter.id)}
+            class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.layerFilter === filter.id
+              ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
+              : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
+          >
+            {filter.label}
+            <span class="ml-0.5 font-mono text-[10px] opacity-70">
+              {brainStore.layerCounts[filter.id]}
+            </span>
+          </button>
+        {/each}
+      </div>
+
+      <div class="h-4 w-px bg-slate-800"></div>
+
+      <div class="flex items-center gap-1.5 px-1">
+        <input
+          type="text"
+          value={brainStore.canvasSearch}
+          oninput={(e) => brainStore.setCanvasSearch(e.currentTarget.value)}
+          placeholder="Фильтр / подсветка..."
+          class="w-36 bg-transparent text-[11px] text-slate-100 placeholder:text-slate-500 outline-none"
+        />
+        {#if brainStore.canvasSearch.trim().length > 0}
+          <span class="font-mono text-[10px] text-amber-300">
+            {brainStore.searchMatchedIds.length}
           </span>
-        </button>
-      {/each}
+          <button
+            type="button"
+            onclick={() => brainStore.setCanvasSearch('')}
+            class="rounded px-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            title="Очистить подсветку"
+          >
+            ×
+          </button>
+        {/if}
+      </div>
     </div>
 
-    <div class="h-4 w-px bg-slate-800"></div>
-
-    <div class="flex items-center gap-1.5 px-1">
-      <input
-        type="text"
-        value={brainStore.canvasSearch}
-        oninput={(e) => brainStore.setCanvasSearch(e.currentTarget.value)}
-        placeholder="Фильтр / подсветка..."
-        class="w-36 bg-transparent text-[11px] text-slate-100 placeholder:text-slate-500 outline-none"
-      />
-      {#if brainStore.canvasSearch.trim().length > 0}
-        <span class="font-mono text-[10px] text-amber-300">
-          {brainStore.searchMatchedIds.length}
-        </span>
-        <button
-          type="button"
-          onclick={() => brainStore.setCanvasSearch('')}
-          class="rounded px-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          title="Очистить подсветку"
-        >
-          ×
-        </button>
-      {/if}
+    <!-- Compact Legend (kept clear of bottom ThoughtBar) -->
+    <div
+      class="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800/80 bg-[#0c101a]/80 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md"
+    >
+      <span class="flex items-center gap-1.5">
+        <span class="h-2.5 w-2.5 rounded-full bg-cyan-400"></span>
+        core
+      </span>
+      <span class="flex items-center gap-1.5">
+        <span class="h-2.5 w-2.5 rounded-full bg-indigo-500"></span>
+        semantic
+      </span>
+      <span class="flex items-center gap-1.5">
+        <span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span>
+        episodic
+      </span>
+      <span class="flex items-center gap-1.5">
+        <span class="h-2.5 w-2.5 rounded-full bg-slate-500"></span>
+        archive
+      </span>
     </div>
   </div>
 
@@ -982,25 +1127,4 @@
     </button>
   </div>
 
-  <!-- Compact Legend -->
-  <div
-    class="pointer-events-none absolute left-4 bottom-4 flex flex-wrap items-center gap-3 rounded-xl border border-slate-800/80 bg-[#0c101a]/80 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md"
-  >
-    <span class="flex items-center gap-1.5">
-      <span class="h-2.5 w-2.5 rounded-full bg-cyan-400"></span>
-      core
-    </span>
-    <span class="flex items-center gap-1.5">
-      <span class="h-2.5 w-2.5 rounded-full bg-indigo-500"></span>
-      semantic
-    </span>
-    <span class="flex items-center gap-1.5">
-      <span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span>
-      episodic
-    </span>
-    <span class="flex items-center gap-1.5">
-      <span class="h-2.5 w-2.5 rounded-full bg-slate-500"></span>
-      archive
-    </span>
-  </div>
 </div>

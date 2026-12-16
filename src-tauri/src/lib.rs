@@ -2085,4 +2085,63 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_link_nodes_deduplicates_bidirectional_edges() {
+        let db = BrainDatabase::open_in_memory().expect("in-memory db");
+        let a = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Alpha Module".to_string(),
+                content: "First independent test node alpha_xyz".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: None,
+                relation: None,
+            },
+        )
+        .expect("commit alpha");
+        let b = queries::commit_node(
+            &db,
+            CommitNodeInput {
+                title: "Beta Module".to_string(),
+                content: "Second independent test node beta_uvw".to_string(),
+                node_type: NodeType::Semantic,
+                pinned: Some(false),
+                link_to_id: Some(a.node.id.clone()),
+                relation: Some(EdgeRelation::RelatesTo),
+            },
+        )
+        .expect("commit beta");
+
+        let edges_before: Vec<MemoryEdgeRecord> = queries::load_graph_snapshot(&db)
+            .expect("snap before")
+            .edges
+            .into_iter()
+            .filter(|e| {
+                (e.source_id == a.node.id && e.target_id == b.node.id)
+                    || (e.source_id == b.node.id && e.target_id == a.node.id)
+            })
+            .collect();
+        assert_eq!(edges_before.len(), 1);
+        assert!((edges_before[0].weight - 0.80).abs() < 1e-6);
+
+        // Linking in opposite direction with lower default weight (0.65) must NOT create a duplicate
+        // and must preserve the maximum weight (0.80) while incrementing fire_count.
+        let updated = queries::link_nodes(&db, &a.node.id, &b.node.id, EdgeRelation::RelatesTo)
+            .expect("reverse link");
+        assert!((updated.weight - 0.80).abs() < 1e-6);
+        assert_eq!(updated.fire_count, 2);
+
+        let edges_after: Vec<MemoryEdgeRecord> = queries::load_graph_snapshot(&db)
+            .expect("snap after")
+            .edges
+            .into_iter()
+            .filter(|e| {
+                (e.source_id == a.node.id && e.target_id == b.node.id)
+                    || (e.source_id == b.node.id && e.target_id == a.node.id)
+            })
+            .collect();
+        assert_eq!(edges_after.len(), 1);
+    }
 }

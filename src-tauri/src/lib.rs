@@ -1541,7 +1541,7 @@ mod tests {
                 default_path.display().to_string()
             ],
             "projectBindings": {
-                custom_path.display().to_string(): "D:\\AetherForge"
+                custom_path.display().to_string(): "D:\\Projects\\sample-project"
             }
         });
         let bom_json = format!("\u{FEFF}{}", serde_json::to_string_pretty(&payload).unwrap());
@@ -1552,7 +1552,7 @@ mod tests {
         assert_eq!(reg.recent_paths.len(), 2);
         assert_eq!(
             get_project_binding(&reg, &custom_path).as_deref(),
-            Some("D:\\AetherForge")
+            Some("D:\\Projects\\sample-project")
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);

@@ -11,7 +11,7 @@ use crate::db::queries::{
     estimate_tokens, load_all_edges_conn, load_all_nodes_conn, EdgeRelation, MemoryEdgeRecord,
     NodeType,
 };
-use crate::db::snapshots::{create_snapshot_in_dir, default_snapshots_dir_for_brain};
+use crate::db::snapshots::{create_auto_sleep_snapshot_in_dir, default_snapshots_dir_for_brain};
 use crate::db::{map_sqlite_error, BrainDatabase, DbError};
 
 const DUPLICATE_COSINE_THRESHOLD: f32 = 0.90;
@@ -50,7 +50,7 @@ pub fn run_consolidation(db: &BrainDatabase) -> Result<SleepConsolidationReport,
     let mut snapshot_path: Option<String> = None;
     if let Some(snap_dir) = default_snapshots_dir_for_brain(db.path()) {
         if db.path().exists() {
-            let info = create_snapshot_in_dir(db, &snap_dir, "auto-sleep")?;
+            let info = create_auto_sleep_snapshot_in_dir(db, &snap_dir)?;
             snapshot_id = Some(info.id);
             snapshot_path = Some(info.path);
         }

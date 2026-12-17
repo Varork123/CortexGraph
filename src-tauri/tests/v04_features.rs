@@ -407,3 +407,68 @@ fn test_mcp_project_scan_overview_and_health() {
     drop(db);
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_auto_sleep_snapshots_deduplicate_and_respect_limit() {
+    let temp_dir = std::env::temp_dir().join(format!("cg-snap-limit-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let brain_path = temp_dir.join("active.brain");
+
+    let db = BrainDatabase::create_cartridge(&brain_path, false).expect("create blank brain");
+    commit_node(
+        &db,
+        CommitNodeInput {
+            title: "Core Rule".to_string(),
+            content: "Always keep snapshots tidy".to_string(),
+            node_type: NodeType::Core,
+            pinned: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("commit core");
+
+    let snap_dir = default_snapshots_dir_for_brain(&brain_path).expect("snapshots dir");
+    let manual = create_snapshot_in_dir(&db, &snap_dir, "manual").expect("manual snap");
+
+    // Repeated sleep calls with identical state / within cooldown must NOT spam snapshots
+    let first_sleep = sleep::run_consolidation(&db).expect("sleep 1");
+    let second_sleep = sleep::run_consolidation(&db).expect("sleep 2");
+    let third_sleep = sleep::run_consolidation(&db).expect("sleep 3");
+
+    assert_eq!(first_sleep.snapshot_id, second_sleep.snapshot_id);
+    assert_eq!(first_sleep.snapshot_id, third_sleep.snapshot_id);
+
+    // Even if content changes during cooldown, only 1 auto-sleep snapshot exists in the window
+    commit_node(
+        &db,
+        CommitNodeInput {
+            title: "Extra Semantic".to_string(),
+            content: "Second node added within cooldown".to_string(),
+            node_type: NodeType::Semantic,
+            pinned: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("commit semantic");
+    let fourth_sleep = sleep::run_consolidation(&db).expect("sleep 4");
+    assert_eq!(fourth_sleep.snapshot_id, first_sleep.snapshot_id);
+
+    let listed = list_snapshots_in_dir(&snap_dir, "active.brain");
+    let auto_count = listed.iter().filter(|s| s.reason == "auto-sleep").count();
+    assert_eq!(auto_count, 1);
+
+    // Simulate 7 historical auto-sleep files -> pruning keeps at most 5 auto-sleep and preserves manual
+    for i in 1..=7_i64 {
+        let legacy_path = snap_dir.join(format!("{}__auto-sleep__h00000000000{}.brain", 1_700_000_000_000_i64 + i * 100_000, i));
+        fs::copy(&manual.path, &legacy_path).expect("copy legacy auto-sleep");
+    }
+    let _ = create_snapshot_in_dir(&db, &snap_dir, "manual").expect("manual trigger prune");
+    let after_prune = list_snapshots_in_dir(&snap_dir, "active.brain");
+    let auto_after = after_prune.iter().filter(|s| s.reason == "auto-sleep").count();
+    let manual_after = after_prune.iter().filter(|s| s.reason == "manual").count();
+    assert_eq!(auto_after, 5);
+    assert_eq!(manual_after, 2);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&temp_dir);
+}

@@ -202,21 +202,21 @@
             <button
               type="button"
               onclick={() => jumpToFilter('conflicts')}
-              class="rounded-xl border p-3 text-left transition {health.contradictionNodes > 0
+              class="rounded-xl border p-3 text-left transition {health.contradictionEdges > 0
                 ? 'border-rose-500/40 bg-rose-950/20 hover:bg-rose-950/35'
                 : 'border-slate-800 bg-[#06080d]/85 hover:border-slate-700'}"
             >
               <p class="text-[10px] tracking-wider text-slate-400 uppercase">Противоречия</p>
               <p
-                class="mt-1 font-mono text-base font-semibold {health.contradictionNodes > 0
+                class="mt-1 font-mono text-base font-semibold {health.contradictionEdges > 0
                   ? 'text-rose-300'
                   : 'text-emerald-300'}"
               >
                 {health.contradictionEdges}
               </p>
               <p class="mt-0.5 text-[11px] text-slate-400">
-                {health.contradictionNodes > 0
-                  ? `Узлов: ${health.contradictionNodes} · Показать →`
+                {health.contradictionEdges > 0
+                  ? `Узлов в конфликте: ${health.contradictionNodes} · Показать →`
                   : 'Конфликтов не найдено'}
               </p>
             </button>

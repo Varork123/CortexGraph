@@ -475,32 +475,35 @@
         {/if}
 
         {#if linkableNodes.length > 0}
-          <div class="flex gap-1.5 pt-1">
+          <div class="space-y-1.5 pt-1">
             <select
               bind:value={linkTargetId}
-              class="min-w-0 flex-1 rounded-lg border border-slate-700/80 bg-[#06080d] px-2 py-1 text-xs text-slate-200 outline-none"
+              class="w-full rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-cyan-400"
             >
               <option value="">Связать с нейроном...</option>
               {#each linkableNodes as candidate}
                 <option value={candidate.id}>{candidate.title}</option>
               {/each}
             </select>
-            <select
-              bind:value={linkRelation}
-              class="w-28 rounded-lg border border-slate-700/80 bg-[#06080d] px-1.5 py-1 text-xs text-slate-300 outline-none"
-            >
-              {#each RELATIONS as rel}
-                <option value={rel.id}>{rel.label}</option>
-              {/each}
-            </select>
-            <button
-              type="button"
-              onclick={handleAddLink}
-              disabled={!linkTargetId}
-              class="rounded-lg bg-slate-800 px-2.5 py-1 text-xs font-medium text-cyan-300 transition hover:bg-slate-700 disabled:opacity-40"
-            >
-              +
-            </button>
+            <div class="flex items-center gap-1.5">
+              <select
+                bind:value={linkRelation}
+                class="min-w-0 flex-1 rounded-lg border border-slate-700/80 bg-[#06080d] px-2.5 py-1.5 text-xs text-slate-300 outline-none focus:border-cyan-400"
+              >
+                {#each RELATIONS as rel}
+                  <option value={rel.id}>{rel.label}</option>
+                {/each}
+              </select>
+              <button
+                type="button"
+                onclick={handleAddLink}
+                disabled={!linkTargetId}
+                class="shrink-0 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-cyan-300 transition hover:bg-slate-700 disabled:opacity-40"
+                title="Добавить связь"
+              >
+                + Связать
+              </button>
+            </div>
           </div>
         {/if}
 

@@ -9,6 +9,8 @@ use super::cartridges::sanitize_cartridge_slug;
 use super::{map_sqlite_error, BrainDatabase, DbError};
 
 const MAX_SNAPSHOTS_PER_BRAIN: usize = 15;
+const MAX_AUTO_SLEEP_SNAPSHOTS: usize = 5;
+const AUTO_SLEEP_MIN_INTERVAL_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +108,163 @@ pub fn create_snapshot_in_dir(
         path: snap_path.display().to_string(),
         brain_name: db.display_name(),
         reason: clean_reason,
+        created_at: now,
+        size_bytes,
+        node_count,
+    })
+}
+
+fn fnv1a64_feed(state: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *state ^= u64::from(b);
+        *state = state.wrapping_mul(0x100_0000_01b3);
+    }
+    *state ^= 0xff;
+    *state = state.wrapping_mul(0x100_0000_01b3);
+}
+
+pub fn compute_db_state_hash(db: &BrainDatabase) -> Result<String, DbError> {
+    let hash = db.with_conn(|conn| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+
+        let mut n_stmt = conn
+            .prepare(
+                r#"
+                SELECT id, title, content, node_type, pinned, ROUND(retention, 3),
+                       COALESCE(file_path, ''), COALESCE(file_hash, ''), tags
+                FROM nodes
+                ORDER BY id
+                "#,
+            )
+            .map_err(map_sqlite_error)?;
+        let n_rows = n_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, f64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })
+            .map_err(map_sqlite_error)?;
+        for r in n_rows {
+            let (id, title, content, ntype, pinned, retention, fp, fh, tags) =
+                r.map_err(map_sqlite_error)?;
+            fnv1a64_feed(&mut h, id.as_bytes());
+            fnv1a64_feed(&mut h, title.as_bytes());
+            fnv1a64_feed(&mut h, content.as_bytes());
+            fnv1a64_feed(&mut h, ntype.as_bytes());
+            fnv1a64_feed(&mut h, &pinned.to_le_bytes());
+            fnv1a64_feed(&mut h, &retention.to_bits().to_le_bytes());
+            fnv1a64_feed(&mut h, fp.as_bytes());
+            fnv1a64_feed(&mut h, fh.as_bytes());
+            fnv1a64_feed(&mut h, tags.as_bytes());
+        }
+
+        let mut e_stmt = conn
+            .prepare(
+                r#"
+                SELECT source_id, target_id, relation, ROUND(weight, 3)
+                FROM edges
+                ORDER BY source_id, target_id, relation
+                "#,
+            )
+            .map_err(map_sqlite_error)?;
+        let e_rows = e_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                ))
+            })
+            .map_err(map_sqlite_error)?;
+        for r in e_rows {
+            let (src, dst, rel, w) = r.map_err(map_sqlite_error)?;
+            fnv1a64_feed(&mut h, src.as_bytes());
+            fnv1a64_feed(&mut h, dst.as_bytes());
+            fnv1a64_feed(&mut h, rel.as_bytes());
+            fnv1a64_feed(&mut h, &w.to_bits().to_le_bytes());
+        }
+
+        let mut r_stmt = conn
+            .prepare("SELECT id FROM node_revisions ORDER BY id")
+            .map_err(map_sqlite_error)?;
+        let r_rows = r_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(map_sqlite_error)?;
+        for r in r_rows {
+            let rid = r.map_err(map_sqlite_error)?;
+            fnv1a64_feed(&mut h, rid.as_bytes());
+        }
+
+        Ok(h)
+    })?;
+
+    Ok(format!("h{:012x}", hash & 0xffff_ffff_ffff))
+}
+
+fn extract_hash_tag_from_id(id: &str) -> Option<&str> {
+    let stem = id.strip_suffix(".brain").unwrap_or(id);
+    let tag = stem.split("__").nth(2)?;
+    if tag.starts_with('h') && tag.len() >= 9 {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+/// Creates an `auto-sleep` snapshot only when content changed AND outside the cooldown window,
+/// keeping at most `MAX_AUTO_SLEEP_SNAPSHOTS` auto snapshots so manual backups are never crowded out.
+pub fn create_auto_sleep_snapshot_in_dir(
+    db: &BrainDatabase,
+    snapshots_dir: &Path,
+) -> Result<BrainSnapshotInfo, DbError> {
+    std::fs::create_dir_all(snapshots_dir)
+        .map_err(|e| DbError::SnapshotFailed(format!("failed to create snapshots dir: {e}")))?;
+
+    let now = Utc::now().timestamp_millis();
+    let state_hash = compute_db_state_hash(db)?;
+    let existing = list_snapshots_in_dir(snapshots_dir, &db.display_name());
+
+    if let Some(latest_auto) = existing.iter().find(|s| s.reason == "auto-sleep") {
+        if extract_hash_tag_from_id(&latest_auto.id) == Some(state_hash.as_str()) {
+            return Ok(latest_auto.clone());
+        }
+        if latest_auto.created_at > 0
+            && now.saturating_sub(latest_auto.created_at) < AUTO_SLEEP_MIN_INTERVAL_MS
+        {
+            return Ok(latest_auto.clone());
+        }
+    }
+
+    let file_name = format!("{now}__auto-sleep__{state_hash}.brain");
+    let snap_path = snapshots_dir.join(&file_name);
+
+    db.export_cartridge(&snap_path)?;
+
+    let size_bytes = std::fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
+    let node_count = db
+        .with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get::<_, i64>(0))
+                .map_err(map_sqlite_error)
+        })
+        .unwrap_or(0)
+        .max(0) as u64;
+
+    prune_old_snapshots(snapshots_dir, MAX_SNAPSHOTS_PER_BRAIN);
+
+    Ok(BrainSnapshotInfo {
+        id: file_name,
+        path: snap_path.display().to_string(),
+        brain_name: db.display_name(),
+        reason: "auto-sleep".to_string(),
         created_at: now,
         size_bytes,
         node_count,
@@ -473,11 +632,25 @@ fn read_snapshot_node_count(path: &Path) -> Option<u64> {
 }
 
 fn prune_old_snapshots(snapshots_dir: &Path, max_keep: usize) {
-    let mut items = list_snapshots_in_dir(snapshots_dir, "");
-    if items.len() <= max_keep {
+    let items = list_snapshots_in_dir(snapshots_dir, "");
+    let mut kept: Vec<BrainSnapshotInfo> = Vec::with_capacity(items.len());
+    let mut auto_sleep_seen = 0_usize;
+
+    for item in items {
+        if item.reason == "auto-sleep" {
+            auto_sleep_seen += 1;
+            if auto_sleep_seen > MAX_AUTO_SLEEP_SNAPSHOTS {
+                let _ = std::fs::remove_file(&item.path);
+                continue;
+            }
+        }
+        kept.push(item);
+    }
+
+    if kept.len() <= max_keep {
         return;
     }
-    for old in items.drain(max_keep..) {
+    for old in kept.drain(max_keep..) {
         let _ = std::fs::remove_file(old.path);
     }
 }

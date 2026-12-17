@@ -228,6 +228,10 @@ class BrainStore {
     return this.nodes.find((n) => n.id === this.selectedNodeId) ?? null;
   });
 
+  contradictionCount = $derived.by<number>(
+    () => this.edges.filter((e) => e.relation === 'contradicts').length
+  );
+
   conflictNodeSet = $derived.by<Set<string>>(() => {
     const set = new Set<string>(this.contradictionNodeIds);
     for (const edge of this.edges) {
@@ -656,6 +660,7 @@ class BrainStore {
           }
           void this.refreshFromTauri().then(() => {
             this.emitPulsesForNodes([committed.id]);
+            void this.refreshBrainHealth();
           });
         }
       });
@@ -668,6 +673,7 @@ class BrainStore {
 
       await listen<GraphSnapshot>('brain://graph-synced', (event) => {
         this.applySnapshot(event.payload);
+        void this.refreshBrainHealth();
       });
     } catch (err) {
       console.error('Failed to hydrate Tauri backend:', err);
@@ -887,6 +893,7 @@ class BrainStore {
               .join(', ')})`
           : `Создан нейрон «${result.node.title}»`;
       await this.refreshFromTauri();
+      void this.refreshBrainHealth();
       this.selectedNodeId = result.node.id;
       for (const edge of result.createdEdges) {
         this.spawnPulse(edge.sourceId, edge.targetId, edge.weight);
@@ -962,6 +969,7 @@ class BrainStore {
     if (this.isBackendConnected) {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('delete_memory_node', { id });
+      void this.refreshBrainHealth();
     }
   }
 
@@ -998,6 +1006,7 @@ class BrainStore {
     if (this.isBackendConnected) {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('unlink_memory_nodes', { sourceId, targetId, relation });
+      void this.refreshBrainHealth();
     }
   }
 
@@ -1011,6 +1020,7 @@ class BrainStore {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('link_memory_nodes', { sourceId, targetId, relation });
       await this.refreshFromTauri();
+      void this.refreshBrainHealth();
       this.spawnPulse(sourceId, targetId, 0.9);
       return;
     }
@@ -1191,6 +1201,7 @@ class BrainStore {
       const { invoke } = await import('@tauri-apps/api/core');
       const updated = await invoke<MemoryNode[]>('simulate_forgetting', { idleDays: clamped });
       this.nodes = updated;
+      void this.refreshBrainHealth();
       return;
     }
 

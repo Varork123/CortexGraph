@@ -1,6 +1,6 @@
 # CortexGraph — Глубокий технический аудит кодовой базы и план развития
 
-> **Объект ревизии:** `d:\CortexGraph` (ветка `main`, версия пакета `0.1.0`, аудит проведён после исправления кнопки `Recall`, починки WAL-монитора и добавления first-run онбординга).
+> **Объект ревизии:** репозиторий `CortexGraph` (ветка `main`, версия пакета `0.1.0`, аудит проведён после исправления кнопки `Recall`, починки WAL-монитора и добавления first-run онбординга).
 > **Охват аудита:** поиск (`queries.rs`), эмбеддер (`embedder.rs`), детектор противоречий и авто-связи (`queries.rs`), «фаза сна» и пластичность (`sleep.rs`, `plasticity.rs`), MCP-сервер и установщик (`mcp/server.rs`, `mcp/installer.rs`), IPC (`mcp/ipc.rs`), Tauri/БД (`lib.rs`, `db/mod.rs`, `schema.rs`, `cartridges.rs`, `importer.rs`), фронтенд (`src/**`), тесты/CI/упаковка (`ci.yml`, `Cargo.toml`, `tauri.conf.json`).
 
 ---

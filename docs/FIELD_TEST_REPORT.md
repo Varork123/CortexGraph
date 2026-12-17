@@ -1,9 +1,9 @@
-# Полевой отчёт CortexGraph на реальном Roblox/Luau-проекте (`AetherForge`)
+# Полевой отчёт CortexGraph на типовом Roblox/Luau-проекте (`sample-luau-project`)
 
 > **Дата тестирования:** 2026-12-16  
-> **Сборка CortexGraph:** `d:\CortexGraph\src-tauri\target\release\cortexgraph.exe` (`v0.1.0`, MCP protocol `2024-11-05`)  
-> **Тестируемый проект:** `D:\AetherForge` (Roblox Luau, `PlaceId: 112004629643802`, milestone `Stage 9.41`, 43 `.luau`/`.lua` скрипта, 2 `.rbxl`/`.rbxlx` референса)  
-> **Картридж теста:** `C:\Users\Varork\AppData\Roaming\dev.cortexgraph.app\cartridges\roblox-field-test.brain` (привязан к `D:\AetherForge`; активный профиль возвращён на `default.brain`)
+> **Сборка CortexGraph:** `<repo>/src-tauri/target/release/cortexgraph.exe` (`v0.1.0`, MCP protocol `2024-11-05`)  
+> **Тестируемый проект:** `<your-project>` (Roblox Luau, 43 `.luau`/`.lua` скрипта, 2 `.rbxl`/`.rbxlx` референса)  
+> **Картридж теста:** `<APPDATA>/dev.cortexgraph.app/cartridges/sample-gamedev.brain` (привязан к `<your-project>`; активный профиль — `default.brain`)
 
 ---
 
@@ -23,7 +23,7 @@
 ## 2. Проверка MCP-конфигурации, IPC-моста и создания картриджа
 
 ### 2.1. Конфиг и транспорт
-- В `C:\Users\Varork\.gemini\antigravity\mcp_config.json` активен сервер `cortexgraph` с командой `D:\CortexGraph\src-tauri\target\release\cortexgraph.exe --mcp-stdio`.
+- В `~/.gemini/antigravity/mcp_config.json` активен сервер `cortexgraph` с командой `<repo>/src-tauri/target/release/cortexgraph.exe --mcp-stdio`.
 - Прямой вызов `--mcp-stdio` (`initialize` -> `notifications/initialized` -> `tools/list`) вернул 3 зарегистрированных инструмента: `memory_recall`, `memory_commit`, `memory_reinforce`.
 - Проверена работа GUI-процесса (`cortexgraph.exe`, `CortexGraph — Neural Agent Memory`) и именованного канала Windows `\\.\pipe\cortexgraph-ipc` (`IPC_PIPE_STATUS: CONNECTED_AND_WRITTEN`): каждый `memory_commit`, `memory_recall` и `memory_reinforce` доставлял события `NodeCommitted` / `SynapsePulse` в работающее приложение.
 
@@ -31,17 +31,17 @@
 При создании изолированного пустого картриджа `probe_empty.brain` (`0` узлов) и выполнении одного вызова `memory_recall` через `cortexgraph.exe --mcp-stdio` количество узлов выросло с **0 до 8**:
 - В `src-tauri/src/lib.rs:461` функция `run_mcp_stdio()` вызывает `BrainDatabase::open(&brain_path)` (`seed_if_blank = true`), тогда как GUI при переключении использует `BrainDatabase::open_cartridge(&path)` (`seed_if_blank = false`).
 - В результате любой чистый проектный картридж без хотя бы одного предварительно записанного узла при первом же обращении MCP-агента загрязняется демо-нейронами (`Отброшенная идея: Docker Qdrant`, `CortexGraph Core`, `Tauri Window #06080d` и др.).
-- **Обход при тесте:** `roblox-field-test.brain` был создан пустым (`BrainDatabase::create_cartridge(..., false)`), в него первым записан реальный `core`-узел `Zero-Crash Boot & Isolation Protocol`, после чего все остальные **16 реальных узлов** и тесты выполнялись через `cortexgraph.exe --mcp-stdio`.
+- **Обход при тесте:** `sample-gamedev.brain` был создан пустым (`BrainDatabase::create_cartridge(..., false)`), в него первым записан реальный `core`-узел `Zero-Crash Boot & Isolation Protocol`, после чего все остальные **16 реальных узлов** и тесты выполнялись через `cortexgraph.exe --mcp-stdio`.
 
 ### 2.3. Наблюдение по `cartridges.json` и UTF-8 BOM
 При парсинге `cartridges.json` в `src-tauri/src/db/cartridges.rs:80` используется `serde_json::from_str(&raw)`. Если файл в Windows был сохранён с UTF-8 BOM (`\xEF\xBB\xBF`, например, стандартным `Set-Content -Encoding UTF8` в PowerShell 5.1), десериализация падает без предупреждения, и `load_registry()` молча перезаписывает реестр дефолтным списком, стирая пользовательские картриджи и `projectBindings`.
 
 ---
 
-## 3. Загрузка реальных знаний `D:\AetherForge` и анализ авто-связывания
+## 3. Загрузка реальных знаний `<your-project>` и анализ авто-связывания
 
 ### 3.1. Масштаб исходного проекта (базовая линия «Без памяти»)
-В `D:\AetherForge` ключевые 23 файла (документация `AGENT.md`, `brain/*.md`, конфиги, серверные сервисы и клиентские контроллеры) занимают **1,271,886 символов (~363,396 токенов по формуле `chars / 3.5`)**:
+В `<your-project>` ключевые 23 файла (документация `AGENT.md`, `brain/*.md`, конфиги, серверные сервисы и клиентские контроллеры) занимают **1,271,886 символов (~363,396 токенов по формуле `chars / 3.5`)**:
 
 | Слой / ключевые файлы | Размер (символы) | Оценка токенов (`chars / 3.5`) |
 | :--- | ---: | ---: |
@@ -115,7 +115,7 @@
 
 ## 6. Проверка «Фазы сна» (`sleep_consolidation`) и забывания Эббингауза
 
-1. **Консолидация дубликатов на живом картридже (`roblox-field-test.brain`):**
+1. **Консолидация дубликатов на живом картридже (`sample-gamedev.brain`):**
    - Добавлены 2 около-дубликата `Auto-Hatch Double-Call Race & Wing Flutter Fix` (с разными тегами `#bugfix #pets #autohatch` и `#regression #altar` и явными связями `fixes` / `relates_to`).
    - `sleep::run_consolidation` отработал за **5 мс**: `mergedDuplicates = 1`, `archivedNodes = 0`, `decayedEdges = 55`, `prunedEdges = 0`, `relinkedEdges = 2`, `tokensSavedEstimate = 78`.
    - Узлы сжались (`21 -> 20`), рёбра перенеслись (`60 -> 58`), выживший узел `node-9487e736` объединил оба блока контента и теги, а его `strength` вырос с `6.0` до `7.5`.
@@ -143,7 +143,7 @@
 
 ## 8. Верификация исправлений (`90c802e`, v0.2.0) и разбор остаточных 2/13 промахов
 
-После реализации исправлений в коммите `90c802e` (`open_brain_for_mcp`, очистка UTF-8 BOM, ключеванный разбор чисел с разделителями тысяч, нормировка 2-hop обхода по степени узла, очистка `build_fts_query`, обновление `LocalEmbedder`, добавление MCP-инструментов `memory_sleep`, `memory_revisions`, `memory_status`) выполнен контрольный прогон на том же наборе `D:\AetherForge`:
+После реализации исправлений в коммите `90c802e` (`open_brain_for_mcp`, очистка UTF-8 BOM, ключеванный разбор чисел с разделителями тысяч, нормировка 2-hop обхода по степени узла, очистка `build_fts_query`, обновление `LocalEmbedder`, добавление MCP-инструментов `memory_sleep`, `memory_revisions`, `memory_status`) выполнен контрольный прогон на том же наборе `<your-project>`:
 
 - **Пустой картридж в `--mcp-stdio`:** `nodeCount = 0` (демо-узлы больше не подмешиваются).
 - **Ложные противоречия при загрузке 17 узлов:** `0` (было `1`).

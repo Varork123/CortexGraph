@@ -4,14 +4,14 @@
 
   const MAX_CANVAS_LABEL_CHARS = 36;
 
-  const LAYER_FILTERS: Array<{ id: LayerFilter; label: string }> = [
+  const LAYER_FILTERS: Array<{ id: LayerFilter; label: string; dot?: string; alertOnly?: boolean }> = [
     { id: 'all', label: 'Все' },
-    { id: 'core', label: 'Ядро' },
-    { id: 'semantic', label: 'Семантика' },
-    { id: 'episodic', label: 'Эпизоды' },
-    { id: 'archive', label: 'Архив' },
-    { id: 'conflicts', label: 'Конфликты' },
-    { id: 'at_risk', label: 'Под угрозой' },
+    { id: 'core', label: 'Ядро', dot: 'bg-cyan-400' },
+    { id: 'semantic', label: 'Семантика', dot: 'bg-indigo-500' },
+    { id: 'episodic', label: 'Эпизоды', dot: 'bg-emerald-500' },
+    { id: 'archive', label: 'Архив', dot: 'bg-slate-500' },
+    { id: 'conflicts', label: 'Конфликты', dot: 'bg-rose-400', alertOnly: true },
+    { id: 'at_risk', label: 'Под угрозой', dot: 'bg-amber-400', alertOnly: true },
   ];
 
   const LAYER_LABELS: Record<NodeType, string> = {
@@ -1071,17 +1071,20 @@
     onwheel={handleWheel}
   ></canvas>
 
-  <!-- Top-left Layer Filters + Live Node Highlight Search + Layer Legend -->
-  <div class="pointer-events-none absolute left-4 top-3 z-10 flex max-w-[calc(100%-18rem)] flex-col items-start gap-2">
-    <div
-      class="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800/90 bg-[#0c101a]/88 p-1.5 backdrop-blur-md"
-    >
-      <div class="flex flex-wrap items-center gap-1">
-        {#each LAYER_FILTERS as filter}
+  <!-- Compact Single-Row Layer Filters + Live Node Highlight Search -->
+  <div
+    class="pointer-events-auto absolute left-4 top-3 z-10 flex max-w-[calc(100%-17.5rem)] items-center gap-1 overflow-x-auto rounded-xl border border-slate-800/80 bg-[#0c101a]/78 px-1.5 py-1 backdrop-blur-md"
+  >
+    <div class="flex shrink-0 items-center gap-0.5">
+      {#each LAYER_FILTERS as filter}
+        {#if !filter.alertOnly || brainStore.layerCounts[filter.id] > 0 || brainStore.layerFilter === filter.id}
           <button
             type="button"
             onclick={() => brainStore.setLayerFilter(filter.id)}
-            class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.layerFilter === filter.id
+            title={filter.id === 'conflicts'
+              ? `Узлы с противоречиями: ${brainStore.layerCounts.conflicts} (конфликтов: ${brainStore.contradictionCount})`
+              : undefined}
+            class="flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition {brainStore.layerFilter === filter.id
               ? filter.id === 'conflicts'
                 ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/45'
                 : filter.id === 'at_risk'
@@ -1089,96 +1092,77 @@
                   : 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
               : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
           >
-            {filter.label}
-            <span class="ml-0.5 font-mono text-[10px] opacity-75">
+            {#if filter.dot}
+              <span class="h-1.5 w-1.5 rounded-full {filter.dot}"></span>
+            {/if}
+            <span>{filter.label}</span>
+            <span class="font-mono text-[10px] opacity-70">
               {brainStore.layerCounts[filter.id]}
             </span>
           </button>
-        {/each}
-        {#if brainStore.layerCounts.stale > 0 || brainStore.layerFilter === 'stale'}
-          <button
-            type="button"
-            onclick={() => brainStore.setLayerFilter('stale')}
-            class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.layerFilter === 'stale'
-              ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/45'
-              : 'text-amber-300/85 hover:bg-slate-800/80 hover:text-amber-200'}"
-            title="Узлы, привязанные к изменённым файлам проекта"
-          >
-            Файлы
-            <span class="ml-0.5 font-mono text-[10px] opacity-80">
-              {brainStore.layerCounts.stale}
-            </span>
-          </button>
         {/if}
-      </div>
-
-      <div class="h-4 w-px bg-slate-800"></div>
-
-      <div class="flex items-center gap-1.5 px-1">
-        <input
-          type="text"
-          value={brainStore.canvasSearch}
-          oninput={(e) => brainStore.setCanvasSearch(e.currentTarget.value)}
-          placeholder="Фильтр / подсветка..."
-          class="w-32 bg-transparent text-[11px] text-slate-100 placeholder:text-slate-500 outline-none"
-        />
-        {#if brainStore.canvasSearch.trim().length > 0}
-          <span class="font-mono text-[10px] text-amber-300">
-            {brainStore.searchMatchedIds.length}
+      {/each}
+      {#if brainStore.layerCounts.stale > 0 || brainStore.layerFilter === 'stale'}
+        <button
+          type="button"
+          onclick={() => brainStore.setLayerFilter('stale')}
+          class="flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition {brainStore.layerFilter === 'stale'
+            ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/45'
+            : 'text-amber-300/85 hover:bg-slate-800/80 hover:text-amber-200'}"
+          title="Узлы, привязанные к изменённым файлам проекта"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-amber-400"></span>
+          <span>Файлы</span>
+          <span class="font-mono text-[10px] opacity-75">
+            {brainStore.layerCounts.stale}
           </span>
-          <button
-            type="button"
-            onclick={() => brainStore.setCanvasSearch('')}
-            class="rounded px-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-            title="Очистить подсветку"
-          >
-            ×
-          </button>
-        {/if}
-      </div>
-
-      <div class="h-4 w-px bg-slate-800"></div>
-
-      <button
-        type="button"
-        onclick={() => brainStore.setMultiSelectMode(!brainStore.multiSelectMode)}
-        class="rounded-lg px-2 py-1 text-[11px] font-medium transition {brainStore.multiSelectMode
-          ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
-          : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
-        title="Мультивыбор: клик или рамка (Shift+перетаскивание работает всегда)"
-      >
-        Выбор ({brainStore.selectedNodeIds.length})
-      </button>
+        </button>
+      {/if}
     </div>
 
-    <!-- Compact Legend (kept clear of bottom ThoughtBar) -->
-    <div
-      class="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800/80 bg-[#0c101a]/80 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md"
+    <div class="h-3.5 w-px shrink-0 bg-slate-800"></div>
+
+    <div class="flex shrink-0 items-center gap-1 px-1">
+      <input
+        type="text"
+        value={brainStore.canvasSearch}
+        oninput={(e) => brainStore.setCanvasSearch(e.currentTarget.value)}
+        placeholder="Фильтр..."
+        class="w-20 bg-transparent text-[11px] text-slate-100 placeholder:text-slate-500 outline-none transition-all focus:w-32"
+      />
+      {#if brainStore.canvasSearch.trim().length > 0}
+        <span class="font-mono text-[10px] text-amber-300">
+          {brainStore.searchMatchedIds.length}
+        </span>
+        <button
+          type="button"
+          onclick={() => brainStore.setCanvasSearch('')}
+          class="rounded px-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+          title="Очистить подсветку"
+        >
+          ×
+        </button>
+      {/if}
+    </div>
+
+    <div class="h-3.5 w-px shrink-0 bg-slate-800"></div>
+
+    <button
+      type="button"
+      onclick={() => brainStore.setMultiSelectMode(!brainStore.multiSelectMode)}
+      class="shrink-0 rounded-lg px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition {brainStore.multiSelectMode
+        ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/45'
+        : 'text-slate-400 hover:bg-slate-800/80 hover:text-slate-200'}"
+      title="Мультивыбор: клик или Shift+рамка на графе"
     >
-      <span class="flex items-center gap-1.5">
-        <span class="h-2.5 w-2.5 rounded-full bg-cyan-400"></span>
-        Ядро
-      </span>
-      <span class="flex items-center gap-1.5">
-        <span class="h-2.5 w-2.5 rounded-full bg-indigo-500"></span>
-        Семантика
-      </span>
-      <span class="flex items-center gap-1.5">
-        <span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span>
-        Эпизоды
-      </span>
-      <span class="flex items-center gap-1.5">
-        <span class="h-2.5 w-2.5 rounded-full bg-slate-500"></span>
-        Архив
-      </span>
-      <span class="text-[10px] text-slate-500">· Shift+рамка: мультивыбор</span>
-    </div>
+      Выбор{brainStore.selectedNodeIds.length > 0 || brainStore.multiSelectMode ? ` (${brainStore.selectedNodeIds.length})` : ''}
+    </button>
   </div>
 
   <!-- Bulk Actions Bar when multiple nodes are selected (or multi-select mode active) -->
   {#if brainStore.selectedNodeIds.length > 1 || (brainStore.multiSelectMode && brainStore.selectedNodeIds.length >= 1)}
     <div
-      class="absolute left-1/2 top-24 z-20 flex -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-2xl border border-sky-500/45 bg-[#0c101a]/95 px-3 py-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
+      class="absolute left-1/2 top-14 z-20 flex -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-2xl border border-sky-500/45 bg-[#0c101a]/95 px-3 py-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
     >
       <span class="rounded-md bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-200">
         Выбрано: {brainStore.selectedNodeIds.length}
